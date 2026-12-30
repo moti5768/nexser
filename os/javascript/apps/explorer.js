@@ -1,6 +1,7 @@
 // Explorer.js
 import {
     resolveFS,
+    readFileContent,
     validateName,
     importFileSmart,
     getUniqueName,
@@ -98,7 +99,7 @@ async function deleteFSItem(parentPath, itemName, rerender, dispatchEvent = true
                 <small style="color:#ff4444;">※この操作は取り消せません。</small>
             </div>`;
 
-        const win = window.nexser?.windowAPI?.showModalWindow("完全削除の確認", msg, {
+        window.nexser?.windowAPI?.showModalWindow("完全削除の確認", msg, {
             width: 320,
             height: 200,
             taskbar: false,
@@ -134,7 +135,6 @@ async function deleteFSItem(parentPath, itemName, rerender, dispatchEvent = true
                             }
                         }
                         await forceSave();
-                        closeModal(win);
                         if (dispatchEvent) {
                             window.dispatchEvent(new Event("fs-updated"));
                         }
@@ -143,9 +143,7 @@ async function deleteFSItem(parentPath, itemName, rerender, dispatchEvent = true
                 },
                 {
                     label: "キャンセル",
-                    action: () => {
-                        closeModal(win);
-                    }
+                    action: null
                 }
             ]
         });
@@ -333,7 +331,7 @@ export function emptyTrash(rerender) {
             ゴミ箱にある ${keys.length} 個のアイテムをすべて完全に削除しますか？
         </div>`;
 
-    const win = window.nexser?.windowAPI?.showModalWindow("ゴミ箱を空にする", msg, {
+    window.nexser?.windowAPI?.showModalWindow("ゴミ箱を空にする", msg, {
         width: 320,
         height: 175,
         overlay: true,
@@ -372,7 +370,6 @@ export function emptyTrash(rerender) {
                     } finally {
                         setBulkUpdating(false);
                     }
-                    closeModal(win);
                     window.dispatchEvent(new Event("fs-updated"));
                     rerender?.();
 
@@ -383,9 +380,7 @@ export function emptyTrash(rerender) {
             },
             {
                 label: "キャンセル",
-                action: () => {
-                    closeModal(win);
-                }
+                action: null
             }
         ]
     });
@@ -468,7 +463,6 @@ function createNewItem(currentPath, listContainer, renderCallback, type = "folde
             return;
         }
 
-        renderCallback?.();
         window.dispatchEvent(new Event("fs-updated"));
     };
 
@@ -498,7 +492,13 @@ function createNewItem(currentPath, listContainer, renderCallback, type = "folde
 function isTrashPath(path) {
     if (!path) return false;
     const normalized = path.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
-    return normalized === "c:/trash" || normalized === "trash" || normalized.endsWith("/trash");
+    return (
+        normalized === "c:/trash" ||
+        normalized === "trash" ||
+        normalized.startsWith("c:/trash/") ||
+        normalized.startsWith("trash/") ||
+        normalized.endsWith("/trash")
+    );
 }
 
 function updateStatusBarSummary(statusBar, folderNode) {
@@ -564,13 +564,106 @@ export default async function Explorer(root, options = {}) {
     // 左ナビゲーション（サイドバー）の表示・非表示状態のロード
     let showSidebar = rawSidebar === null ? true : (rawSidebar === true || rawSidebar === "true");
 
-    // 自動整列のオン・オフ状態と座標保存用変数
-    let autoArrange = savedAutoArrange;
-    if (autoArrange === undefined) autoArrange = true;
+    // 自動整列のオン・オフ状態と座標保存用変数（未保存時の null も正しく true として扱う）
+    let autoArrange = (savedAutoArrange === null || savedAutoArrange === undefined)
+        ? true
+        : (savedAutoArrange === true || savedAutoArrange === "true");
     let iconPositions = {};
+    let renderSeq = 0;
 
-    // 固定参照保持
+    // 固定参照保持（nth-child 依存を排し、生成時のボタン参照を直接保持）
     let listContainer, pathLabel, treeContainer, searchInput, sidebarContainer;
+    let backBtnEl, forwardBtnEl, upBtnEl, viewControlsEl;
+    let activeSearchQuery = null;
+
+    // リボン構造が変わった時だけ再構築する（選択状態の disabled は展開時に ribbon.js が動的評価）
+    let lastRibbonSignature = "";
+    const syncExplorerRibbon = (force = false) => {
+        if (!win) return;
+        const signature = [
+            isTrashPath(currentPath),
+            viewMode,
+            showSidebar,
+            showFileExtensions,
+            autoArrange,
+            sortKey,
+            sortOrder
+        ].join("|");
+        if (!force && signature === lastRibbonSignature) return;
+        lastRibbonSignature = signature;
+        setupRibbon(win, () => currentPath, render, getExplorerMenus());
+    };
+
+    // 通常一覧・検索結果の双方からアイテムの実体パスとノードを正確に解決する共通ヘルパー
+    const getItemLocation = (itemEl) => {
+        if (!itemEl) return null;
+        const name = itemEl.dataset.name;
+        if (!name) return null;
+        const parentPath = itemEl.dataset.parentPath !== undefined
+            ? itemEl.dataset.parentPath
+            : currentPath;
+        const fullPath = itemEl.dataset.fullPath
+            || (parentPath ? `${parentPath}/${name}` : name);
+        const node = resolveFS(parentPath)?.[name] || null;
+        return { name, parentPath, fullPath, node };
+    };
+
+    // 検索中は検索結果を最新化、通常時はカレントフォルダを再描画
+    const refreshCurrentView = () => {
+        if (activeSearchQuery) {
+            renderSearchResults(activeSearchQuery);
+        } else {
+            render(currentPath);
+        }
+    };
+
+    // 選択処理の共通化 (Ctrl/Shift 複数選択・検索結果対応)
+    const selectItemUI = async (targetItem, e) => {
+        if (!listContainer || !targetItem) return;
+        globalSelected.window = win;
+        const itemsArray = Array.from(listContainer.querySelectorAll(".explorer-item"));
+
+        if (e && e.ctrlKey) {
+            if (globalSelected.items.has(targetItem)) {
+                globalSelected.items.delete(targetItem);
+                targetItem.classList.remove("selected");
+            } else {
+                globalSelected.items.add(targetItem);
+                targetItem.classList.add("selected");
+            }
+            globalSelected.lastSelected = targetItem;
+        } else if (e && e.shiftKey && globalSelected.lastSelected) {
+            const startIdx = itemsArray.indexOf(globalSelected.lastSelected);
+            const endIdx = itemsArray.indexOf(targetItem);
+            const [min, max] = [Math.min(startIdx, endIdx), Math.max(startIdx, endIdx)];
+
+            globalSelected.items.forEach(i => i.classList.remove("selected"));
+            globalSelected.items.clear();
+
+            for (let i = min; i <= max; i++) {
+                globalSelected.items.add(itemsArray[i]);
+                itemsArray[i].classList.add("selected");
+            }
+        } else {
+            globalSelected.items.forEach(i => i.classList.remove("selected"));
+            globalSelected.items.clear();
+            globalSelected.items.add(targetItem);
+            targetItem.classList.add("selected");
+            globalSelected.lastSelected = targetItem;
+        }
+
+        const statusBar = win?._statusBar;
+        if (statusBar && globalSelected.items.size === 1) {
+            const loc = getItemLocation(targetItem);
+            if (loc?.node) {
+                const size = await calcNodeSize(loc.node, loc.fullPath);
+                if (!isAlive() || globalSelected.items.size !== 1 || !globalSelected.items.has(targetItem)) return;
+                statusBar.textContent = `${loc.name} | ${loc.node.type} | ${formatSize(size)}`;
+            }
+        } else if (statusBar && globalSelected.items.size > 1) {
+            statusBar.textContent = `${globalSelected.items.size} 個のアイテムを選択中`;
+        }
+    };
 
     let isSelecting = false;
     let selectionBox = null;
@@ -593,7 +686,6 @@ export default async function Explorer(root, options = {}) {
                 selectionBox.remove();
                 selectionBox = null;
             }
-            setupRibbon(win, () => currentPath, render, getExplorerMenus());
             setTimeout(() => { wasDragging = false; }, 50);
         }
     };
@@ -633,6 +725,20 @@ export default async function Explorer(root, options = {}) {
     // ダブルクリック・アドレスバー共通ロジック
     // ------------------------
     function openFSItem(name, node, parentPath) {
+        // ゴミ箱内のアイテムは直接実行・編集させず、元の場所への復元確認へ誘導する
+        if (isTrashPath(parentPath)) {
+            const cleanDisplayName = name.replace(/^\d+_/, "");
+            window.nexser?.windowAPI?.confirmWindow(
+                `ゴミ箱内の「${cleanDisplayName}」は直接開けません。\n元の場所へ復元しますか？`,
+                async (confirmed) => {
+                    if (!confirmed) return;
+                    await restoreFSItem(name, () => refreshCurrentView(), true);
+                },
+                { title: "ゴミ箱", parentWin: win, width: 380 }
+            );
+            return;
+        }
+
         const initialPath = parentPath ? `${parentPath}/${name}` : name;
         const resolved = resolveLinkTarget(node, initialPath);
         const targetNode = resolved.node;
@@ -671,164 +777,198 @@ export default async function Explorer(root, options = {}) {
     }
 
     // ------------------------
-    // 折りたたみ式アドレスバー作成
+    // 折りたたみ式アドレスバー作成（開いた時だけ＆展開階層のみ遅延構築）
     // ------------------------
-    function createTreeDropdown(container, currentPath) {
-        while (container.firstChild) container.removeChild(container.firstChild);
-        container.classList.add("tree-container");
-        container.dataset.tooltip = "別のフォルダ / ファイルに移動する";
-        const label = document.createElement("span");
-        label.className = "tree-label";
-        label.textContent = currentPath.split("/").pop();
-        container.appendChild(label);
+    const isPathOrAncestor = (targetPath, prefixPath) => {
+        const normTarget = (targetPath || "").replace(/\/+$/, "");
+        const normPrefix = (prefixPath || "").replace(/\/+$/, "");
+        return normTarget === normPrefix || normTarget.startsWith(`${normPrefix}/`);
+    };
 
-        let treePanel = win._treePanel;
-        if (!treePanel) {
-            treePanel = document.createElement("div");
-            treePanel.className = "tree-panel";
-            treePanel.style.display = "none";
-            const winEl = root.closest(".window");
-            winEl.appendChild(treePanel);
-            treePanel.style.position = "fixed";
-            win._treePanel = treePanel;
-        }
+    function rebuildTreePanelContent() {
+        const treePanel = win?._treePanel;
+        if (!treePanel) return;
+
         treePanel.innerHTML = "";
+        win._treePanelDirty = false;
 
-        function positionTreePanel() {
-            const rect = label.getBoundingClientRect();
-            treePanel.style.left = rect.left + "px";
-            treePanel.style.top = rect.bottom + "px";
-        }
+        function buildTreeLevel(node, parentEl, path = "", depth = 0, prefix = "", visited = new Set()) {
+            if (!node || typeof node !== "object" || depth > 20 || visited.has(node)) return;
+            const nextVisited = new Set(visited);
+            nextVisited.add(node);
 
-        const arrowBtn = document.createElement("button");
-        arrowBtn.className = "tree-label-arrow";
-        arrowBtn.textContent = "▼";
-        arrowBtn.style.position = "absolute";
-        arrowBtn.style.marginRight = "0px";
-        arrowBtn.style.right = "0px";
-        label.appendChild(arrowBtn);
+            const entries = Object.entries(node).filter(([k, v]) => !isSystemMetaKey(k) && v && typeof v === "object" && (showHidden || !v.hidden));
+            const fragment = document.createDocumentFragment();
 
-        arrowBtn.addEventListener("mousedown", e => {
-            e.stopPropagation();
-            positionTreePanel();
-            const isOpen = treePanel.style.display === "block";
-            treePanel.style.display = isOpen ? "none" : "block";
-        });
-        label.addEventListener("mousedown", e => {
-            e.stopPropagation();
-            document.querySelectorAll(".ribbon-dropdown").forEach(dd => dd.style.display = "none");
-            document.querySelectorAll(".ribbon-menu").forEach(m => m.classList.remove("selected"));
-            positionTreePanel();
-            const win = label.closest(".window");
-            if (win) window.nexser?.windowAPI?.bringToFront(win);
-            const isOpen = treePanel.style.display === "block";
-            treePanel.style.display = isOpen ? "none" : "block";
-        });
+            entries.forEach(([name, child], index) => {
+                const fullPath = path ? `${path}/${name}` : name;
+                const isFolder = child.type === "folder";
+                const hasChildren = isFolder && Object.keys(child).some(k => !isSystemMetaKey(k));
 
-        if (!win._treeOutsideHandlerInstalled) {
-            win._treeOutsideHandlerInstalled = true;
-            win._treeOutsideClickHandler = e => {
-                const treePanel = win._treePanel;
-                if (!treePanel || treePanel.style.display === "none") return;
+                const isLast = index === entries.length - 1;
+                const newPrefix = prefix + (isLast ? "└─ " : "├─ ");
+                const childIndentPrefix = prefix + (isLast ? "   " : "│  ");
 
-                const isSafeElement =
-                    e.target.closest(".tree-container") ||
-                    e.target.closest(".tree-panel") ||
-                    e.target.closest(".ribbon-menu") ||
-                    e.target.closest("#start-btn");
+                const item = document.createElement("div");
+                item.className = "tree-item";
+                item.style.fontFamily = "Consolas, monospace";
+                item.style.cursor = "pointer";
+                fragment.appendChild(item);
 
-                if (!isSafeElement) {
-                    treePanel.style.display = "none";
-                }
-            };
-            document.addEventListener("mousedown", win._treeOutsideClickHandler);
-        }
+                if (hasChildren) {
+                    const arrowBtn = document.createElement("button");
+                    arrowBtn.className = "tree-arrow";
+                    arrowBtn.textContent = "▶";
+                    arrowBtn.style.cssText = "margin-right:4px; font-family:Consolas, monospace; width:20px; height:20px; padding:0; line-height:18px; text-align:center;";
+                    item.appendChild(arrowBtn);
 
-        function buildTree(node, parentEl, path = "", depth = 0, prefix = "", currentPath = "", visited = new Set()) {
-            if (node && typeof node === "object") {
-                if (visited.has(node)) return;
-                visited.add(node);
-            }
+                    const subContainer = document.createElement("div");
+                    subContainer.style.marginLeft = "12px";
+                    subContainer.dataset.loaded = "false";
+                    fragment.appendChild(subContainer);
 
-            try {
-                const entries = Object.entries(node).filter(([k, v]) => !isSystemMetaKey(k) && (showHidden || !v.hidden));
-                const fragment = document.createDocumentFragment();
+                    const ensureChildrenBuilt = () => {
+                        if (subContainer.dataset.loaded === "true") return;
+                        subContainer.dataset.loaded = "true";
+                        buildTreeLevel(child, subContainer, fullPath, depth + 1, childIndentPrefix, nextVisited);
+                    };
 
-                entries.forEach(([name, child], index) => {
-                    const fullPath = path ? `${path}/${name}` : name;
-                    const isFolder = child.type === "folder";
-                    const hasChildren = isFolder && Object.keys(child).some(k => !isSystemMetaKey(k));
-
-                    const isLast = index === entries.length - 1;
-                    const newPrefix = prefix + (isLast ? "└─ " : "├─ ");
-
-                    const item = document.createElement("div");
-                    item.className = "tree-item";
-                    item.style.fontFamily = "Consolas, monospace";
-                    item.style.cursor = "pointer";
-
-                    fragment.appendChild(item);
-
-                    let arrowBtn, subContainer;
-
-                    if (hasChildren) {
-                        arrowBtn = document.createElement("button");
-                        arrowBtn.className = "tree-arrow";
-                        arrowBtn.textContent = "▶";
-                        arrowBtn.style.cssText = "margin-right:4px; font-family:Consolas, monospace; width:20px; height:20px; padding:0; line-height:18px; text-align:center;";
-                        item.appendChild(arrowBtn);
-
-                        subContainer = document.createElement("div");
-                        subContainer.style.marginLeft = "12px";
-
-                        fragment.appendChild(subContainer);
-
-                        if (currentPath.startsWith(fullPath)) {
-                            subContainer.style.display = "block";
-                            arrowBtn.textContent = "▼";
-                        } else {
-                            subContainer.style.display = "none";
-                        }
-
-                        arrowBtn.addEventListener("click", e => {
-                            e.stopPropagation();
-                            const expanded = subContainer.style.display === "block";
-                            subContainer.style.display = expanded ? "none" : "block";
-                            arrowBtn.textContent = expanded ? "▶" : "▼";
-                        });
+                    if (isPathOrAncestor(currentPath, fullPath)) {
+                        subContainer.style.display = "block";
+                        arrowBtn.textContent = "▼";
+                        ensureChildrenBuilt();
                     } else {
-                        const spacer = document.createElement("span");
-                        spacer.style.display = "inline-block";
-                        spacer.style.width = "24px";
-                        item.appendChild(spacer);
+                        subContainer.style.display = "none";
                     }
 
-                    const text = document.createElement("span");
-                    text.textContent = newPrefix + name;
-                    item.appendChild(text);
-
-                    item.addEventListener("click", e => {
+                    arrowBtn.addEventListener("click", e => {
                         e.stopPropagation();
-                        openFSItem(name, child, path || "");
-                        if (win._treePanel) {
-                            win._treePanel.style.display = "none";
-                        }
+                        const expanded = subContainer.style.display === "block";
+                        if (!expanded) ensureChildrenBuilt();
+                        subContainer.style.display = expanded ? "none" : "block";
+                        arrowBtn.textContent = expanded ? "▶" : "▼";
                     });
+                } else {
+                    const spacer = document.createElement("span");
+                    spacer.style.display = "inline-block";
+                    spacer.style.width = "24px";
+                    item.appendChild(spacer);
+                }
 
-                    if (hasChildren) {
-                        buildTree(child, subContainer, fullPath, depth + 1, prefix + (isLast ? "   " : "│  "), currentPath, visited);
+                const text = document.createElement("span");
+                text.textContent = newPrefix + name;
+                item.appendChild(text);
+
+                item.addEventListener("click", e => {
+                    e.stopPropagation();
+                    openFSItem(name, child, path || "");
+                    if (win._treePanel) {
+                        win._treePanel.style.display = "none";
                     }
                 });
+            });
 
-                parentEl.appendChild(fragment);
-            } finally {
-                if (node && typeof node === "object") {
-                    visited.delete(node);
+            parentEl.appendChild(fragment);
+        }
+
+        buildTreeLevel(FS, treePanel, "", 0, "", new Set());
+    }
+
+    function createTreeDropdown(container, targetPath) {
+        const displayLabel = (targetPath || "C:").split("/").filter(Boolean).pop() || "C:";
+
+        if (!container._treeDropdownInitialized) {
+            container._treeDropdownInitialized = true;
+            container.innerHTML = "";
+            container.classList.add("tree-container");
+            container.dataset.tooltip = "別のフォルダ / ファイルに移動する";
+
+            const label = document.createElement("span");
+            label.className = "tree-label";
+
+            const labelText = document.createElement("span");
+            labelText.className = "tree-label-text";
+            label.appendChild(labelText);
+
+            const arrowBtn = document.createElement("button");
+            arrowBtn.className = "tree-label-arrow";
+            arrowBtn.textContent = "▼";
+            arrowBtn.style.position = "absolute";
+            arrowBtn.style.marginRight = "0px";
+            arrowBtn.style.right = "0px";
+            label.appendChild(arrowBtn);
+
+            container.appendChild(label);
+            win._treeLabelText = labelText;
+
+            let treePanel = win._treePanel;
+            if (!treePanel) {
+                treePanel = document.createElement("div");
+                treePanel.className = "tree-panel";
+                treePanel.style.display = "none";
+                const winEl = root.closest(".window");
+                winEl.appendChild(treePanel);
+                treePanel.style.position = "fixed";
+                win._treePanel = treePanel;
+            }
+
+            const positionTreePanel = () => {
+                const rect = label.getBoundingClientRect();
+                treePanel.style.left = rect.left + "px";
+                treePanel.style.top = rect.bottom + "px";
+            };
+
+            const toggleTreePanel = (e) => {
+                e.stopPropagation();
+                document.querySelectorAll(".ribbon-dropdown").forEach(dd => dd.style.display = "none");
+                document.querySelectorAll(".ribbon-menu").forEach(m => m.classList.remove("selected"));
+                const parentWinEl = label.closest(".window");
+                if (parentWinEl) window.nexser?.windowAPI?.bringToFront(parentWinEl);
+
+                const isOpen = treePanel.style.display === "block";
+                if (isOpen) {
+                    treePanel.style.display = "none";
+                } else {
+                    positionTreePanel();
+                    if (win._treePanelDirty || treePanel.childElementCount === 0) {
+                        rebuildTreePanelContent();
+                    }
+                    treePanel.style.display = "block";
                 }
+            };
+
+            arrowBtn.addEventListener("mousedown", toggleTreePanel);
+            label.addEventListener("mousedown", toggleTreePanel);
+
+            if (!win._treeOutsideHandlerInstalled) {
+                win._treeOutsideHandlerInstalled = true;
+                win._treeOutsideClickHandler = e => {
+                    const panel = win._treePanel;
+                    if (!panel || panel.style.display === "none") return;
+
+                    const isSafeElement =
+                        e.target.closest(".tree-container") ||
+                        e.target.closest(".tree-panel") ||
+                        e.target.closest(".ribbon-menu") ||
+                        e.target.closest("#start-btn");
+
+                    if (!isSafeElement) {
+                        panel.style.display = "none";
+                    }
+                };
+                document.addEventListener("mousedown", win._treeOutsideClickHandler);
             }
         }
 
-        buildTree(FS, treePanel, "", 0, "", currentPath, new Set());
+        if (win._treeLabelText) {
+            win._treeLabelText.textContent = displayLabel;
+        }
+        win._treePanelDirty = true;
+
+        // パネルが開かれている最中だけ即時更新し、閉じている間はDOM生成を一切行わない
+        if (win._treePanel && win._treePanel.style.display === "block") {
+            rebuildTreePanelContent();
+        }
     }
 
     // ------------------------
@@ -836,6 +976,8 @@ export default async function Explorer(root, options = {}) {
     // ------------------------
     const render = async (path) => {
         if (!isAlive()) return;
+        const mySeq = ++renderSeq;
+        activeSearchQuery = null;
         currentPath = path;
 
         if (searchInput && document.activeElement !== searchInput) {
@@ -846,15 +988,17 @@ export default async function Explorer(root, options = {}) {
             listContainer.querySelectorAll(".no-result-message,.search-result-item").forEach(el => el.remove());
         }
 
-        // 拡張子表示設定を毎回ロードして同期
-        const rawShowExt = await loadSetting("explorerShowFileExtensions");
-        if (!isAlive()) return;
-        showFileExtensions = rawShowExt === null ? true : (rawShowExt === true || rawShowExt === "true");
-
-        // フォルダごとのアイコン座標設定を読み込み
+        // 拡張子表示設定とアイコン座標設定を並列読み込み
         const safePath = currentPath.replace(/\//g, "_") || "root";
-        iconPositions = await loadSetting(`explorerIconPositions_${safePath}`) || {};
-        if (!isAlive()) return;
+        const [latestShowExt, savedPositions] = await Promise.all([
+            loadSetting("explorerShowFileExtensions"),
+            loadSetting(`explorerIconPositions_${safePath}`)
+        ]);
+        // 待機中に別のフォルダ移動や検索が実行されていた場合は古い描画を破棄
+        if (!isAlive() || mySeq !== renderSeq) return;
+
+        showFileExtensions = latestShowExt === null ? true : (latestShowExt === true || latestShowExt === "true");
+        iconPositions = savedPositions || {};
 
         // 複数選択解除
         if (globalSelected.items.size > 0) {
@@ -864,7 +1008,7 @@ export default async function Explorer(root, options = {}) {
             globalSelected.window = null;
         }
 
-        setupRibbon(win, () => currentPath, render, getExplorerMenus());
+        syncExplorerRibbon(false);
 
         // 初回生成
         if (!listContainer) {
@@ -947,6 +1091,9 @@ export default async function Explorer(root, options = {}) {
                     }
                 } catch (err) { }
 
+                // ゴミ箱および検索結果画面への外部ファイル／URL直接ドロップを禁止
+                if (isTrashPath(currentPath) || activeSearchQuery) return;
+
                 const folderNode = resolveFS(currentPath);
                 if (!folderNode || folderNode.type !== "folder") return;
 
@@ -973,6 +1120,7 @@ export default async function Explorer(root, options = {}) {
                 const urlToSave = uriList || textPlain;
 
                 if (!hasFiles && urlToSave) {
+                    if (!assertWritableFS()) return;
                     if (createUrlShortcutNode(urlToSave, folderNode)) {
                         await forceSave();
                         window.dispatchEvent(new Event("fs-updated"));
@@ -982,6 +1130,9 @@ export default async function Explorer(root, options = {}) {
                 }
 
                 if (initialEntries.length === 0) return;
+
+                // プログレスウィンドウ生成・半透明化の前に必ず書き込み権限を検証する
+                if (!assertWritableFS()) return;
 
                 // 4. 総項目数をカウントする
                 let totalFiles = 0;
@@ -1017,7 +1168,7 @@ export default async function Explorer(root, options = {}) {
                 let processedCount = 0;
 
                 const addFileToNode = async (file, targetNode) => {
-                    pg.update(processedCount, totalFiles, `${file.name} をコピーしています...`);
+                    pg?.update(processedCount, totalFiles, `${file.name} をコピーしています...`);
                     let targetName = getUniqueName(targetNode, file.name);
 
                     try {
@@ -1047,7 +1198,7 @@ export default async function Explorer(root, options = {}) {
                         const newDirNode = targetNode[dirName];
 
                         processedCount++;
-                        pg.update(processedCount, totalFiles, `${dirName} を作成しています...`);
+                        pg?.update(processedCount, totalFiles, `${dirName} を作成しています...`);
 
                         const reader = entry.createReader();
                         const getEntries = () => new Promise(res => reader.readEntries(res));
@@ -1062,8 +1213,6 @@ export default async function Explorer(root, options = {}) {
                         } while (batch && batch.length > 0);
                     }
                 };
-
-                if (!assertWritableFS()) return;
 
                 setBulkUpdating(true);
                 try {
@@ -1128,11 +1277,13 @@ export default async function Explorer(root, options = {}) {
             backBtn.style.flexShrink = "0";
             backBtn.disabled = historyStack.length === 0;
             backBtn.classList.toggle("pointer_none", historyStack.length === 0);
+            backBtnEl = backBtn;
 
             const upBtn = document.createElement("button");
             upBtn.className = "up-button";
             upBtn.textContent = "↑";
             upBtn.dataset.tooltip = "上の階層へ";
+            upBtnEl = upBtn;
 
             upBtn.onclick = () => {
                 const isAtRoot = currentPath === "" || currentPath === "C:" || currentPath === "C" || currentPath === "C:/";
@@ -1152,6 +1303,7 @@ export default async function Explorer(root, options = {}) {
             forwardBtn.style.flexShrink = "0";
             forwardBtn.disabled = forwardStack.length === 0;
             forwardBtn.classList.toggle("pointer_none", forwardStack.length === 0);
+            forwardBtnEl = forwardBtn;
 
             const refreshBtn = document.createElement("button");
             refreshBtn.textContent = "↻";
@@ -1163,6 +1315,7 @@ export default async function Explorer(root, options = {}) {
             };
 
             const viewControls = document.createElement("div");
+            viewControlsEl = viewControls;
             viewControls.className = "view-controls";
             viewControls.style.display = "flex";
             viewControls.style.flexWrap = "nowrap";
@@ -1405,7 +1558,6 @@ export default async function Explorer(root, options = {}) {
                             globalSelected.items.clear();
                             globalSelected.lastSelected = null;
                             globalSelected.window = null;
-                            setupRibbon(win, () => currentPath, render, getExplorerMenus());
 
                             const statusBar = win?._statusBar;
                             if (statusBar) {
@@ -1424,48 +1576,38 @@ export default async function Explorer(root, options = {}) {
                     const item = e.target.closest(".explorer-item");
                     if (!item) return;
 
-                    const name = item.dataset.name;
-                    const node = resolveFS(currentPath)?.[name];
-                    if (!node) return;
+                    const loc = getItemLocation(item);
+                    if (!loc?.node) return;
 
-                    openFSItem(name, node, currentPath);
+                    openFSItem(loc.name, loc.node, loc.parentPath);
                 });
             }
         }
 
         if (treeContainer) createTreeDropdown(treeContainer, currentPath);
 
-        const bBtn = win?.querySelector(".explorer-header button:nth-child(1)");
-        const fBtn = win?.querySelector(".explorer-header button:nth-child(2)");
-        const uBtn = win?.querySelector(".up-button");
-
-        const viewControlsEl = win?.querySelector(".view-controls");
         if (viewControlsEl) {
             viewControlsEl.querySelectorAll(".view-mode-btn").forEach(b => {
-                if (b.dataset.mode === viewMode) {
-                    b.classList.add("selected");
-                } else {
-                    b.classList.remove("selected");
-                }
+                b.classList.toggle("selected", b.dataset.mode === viewMode);
             });
         }
 
-        if (bBtn) {
+        if (backBtnEl) {
             const isBackDisabled = historyStack.length === 0;
-            bBtn.disabled = isBackDisabled;
-            bBtn.classList.toggle("pointer_none", isBackDisabled);
+            backBtnEl.disabled = isBackDisabled;
+            backBtnEl.classList.toggle("pointer_none", isBackDisabled);
         }
 
-        if (fBtn) {
+        if (forwardBtnEl) {
             const isForwardDisabled = forwardStack.length === 0;
-            fBtn.disabled = isForwardDisabled;
-            fBtn.classList.toggle("pointer_none", isForwardDisabled);
+            forwardBtnEl.disabled = isForwardDisabled;
+            forwardBtnEl.classList.toggle("pointer_none", isForwardDisabled);
         }
 
-        if (uBtn) {
-            const isAtRoot = currentPath === "" || currentPath === "C:" || currentPath === "C";
-            uBtn.disabled = isAtRoot;
-            uBtn.classList.toggle("pointer_none", isAtRoot);
+        if (upBtnEl) {
+            const isAtRoot = currentPath === "" || currentPath === "C:" || currentPath === "C" || currentPath === "C:/";
+            upBtnEl.disabled = isAtRoot;
+            upBtnEl.classList.toggle("pointer_none", isAtRoot);
         }
 
         // ファイル・フォルダリスト
@@ -1481,8 +1623,8 @@ export default async function Explorer(root, options = {}) {
             if (!showHidden && itemData.hidden) continue;
 
             let size = 0;
-            if (itemData.type === "file") {
-                size = typeof itemData.size === "number" ? itemData.size : (itemData.content?.length || 0);
+            if (itemData.type === "file" || itemData.type === "app") {
+                size = getDirectFileSize(itemData);
             }
 
             itemsList.push({ name, itemData, size });
@@ -1556,55 +1698,6 @@ export default async function Explorer(root, options = {}) {
 
         const fragment = document.createDocumentFragment();
 
-        // 選択処理の共通化 (Ctrl/Shift 複数選択対応)
-        const selectItemUI = async (targetItem, e) => {
-            globalSelected.window = win;
-            const itemsArray = Array.from(listContainer.querySelectorAll(".explorer-item"));
-
-            if (e && e.ctrlKey) {
-                if (globalSelected.items.has(targetItem)) {
-                    globalSelected.items.delete(targetItem);
-                    targetItem.classList.remove("selected");
-                } else {
-                    globalSelected.items.add(targetItem);
-                    targetItem.classList.add("selected");
-                }
-                globalSelected.lastSelected = targetItem;
-            } else if (e && e.shiftKey && globalSelected.lastSelected) {
-                const startIdx = itemsArray.indexOf(globalSelected.lastSelected);
-                const endIdx = itemsArray.indexOf(targetItem);
-                const [min, max] = [Math.min(startIdx, endIdx), Math.max(startIdx, endIdx)];
-
-                globalSelected.items.forEach(i => i.classList.remove("selected"));
-                globalSelected.items.clear();
-
-                for (let i = min; i <= max; i++) {
-                    globalSelected.items.add(itemsArray[i]);
-                    itemsArray[i].classList.add("selected");
-                }
-            } else {
-                globalSelected.items.forEach(i => i.classList.remove("selected"));
-                globalSelected.items.clear();
-                globalSelected.items.add(targetItem);
-                targetItem.classList.add("selected");
-                globalSelected.lastSelected = targetItem;
-            }
-
-            setupRibbon(win, () => currentPath, render, getExplorerMenus());
-
-            const statusBar = win?._statusBar;
-            if (statusBar && globalSelected.items.size === 1) {
-                const targetName = targetItem.dataset.name;
-                const node = resolveFS(currentPath)?.[targetName];
-                if (node) {
-                    const size = await calcNodeSize(node, `${currentPath}/${targetName}`);
-                    statusBar.textContent = `${targetName} | ${node.type} | ${formatSize(size)}`;
-                }
-            } else if (statusBar && globalSelected.items.size > 1) {
-                statusBar.textContent = `${globalSelected.items.size} 個のアイテムを選択中`;
-            }
-        };
-
         if (viewMode === "details") {
             const headerRow = document.createElement("div");
             headerRow.className = "details-header-row";
@@ -1612,7 +1705,8 @@ export default async function Explorer(root, options = {}) {
 
             const createColHeader = (text, key, flexStyle, padLeft) => {
                 const col = document.createElement("div");
-                col.textContent = text;
+                const sortMark = sortKey === key ? (sortOrder === "asc" ? " ▲" : " ▼") : "";
+                col.textContent = `${text}${sortMark}`;
                 col.style.cssText = `flex: ${flexStyle}; min-width: 0; padding-left: ${padLeft}; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; user-select: none;`;
 
                 col.onclick = async () => {
@@ -1698,6 +1792,7 @@ export default async function Explorer(root, options = {}) {
             const isFolder = itemData && itemData.type === "folder";
             const displayName = isFolder ? name : getDisplayFileName(name, showFileExtensions);
             const safeDisplayName = escapeHTML(displayName);
+            const hasInlineInput = Boolean(item.querySelector("input"));
 
             if (viewMode === "icon") {
                 item.style.display = "";
@@ -1725,12 +1820,10 @@ export default async function Explorer(root, options = {}) {
                     item.style.top = "";
                 }
 
-                const newHTML = `
-                    <div class="item-icon-large" style="width: 44px; height: 44px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; line-height: 1;">${iconHtml}</div>
-                    <div class="item-name-label">${safeDisplayName}</div>
-                `;
-                if (item.innerHTML !== newHTML) {
-                    item.innerHTML = newHTML;
+                const nextRenderKey = `icon|${iconChar}|${displayName}`;
+                if (hasInlineInput || item.dataset.renderKey !== nextRenderKey) {
+                    item.dataset.renderKey = nextRenderKey;
+                    item.innerHTML = `<div class="item-icon-large" style="width: 44px; height: 44px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; line-height: 1;">${iconHtml}</div><div class="item-name-label">${safeDisplayName}</div>`;
                 }
             } else if (viewMode === "details") {
                 const size = itemData.type === "folder" ? "" : formatSize(sizeValue);
@@ -1757,17 +1850,10 @@ export default async function Explorer(root, options = {}) {
                     ? new Date(itemData.lastModified).toLocaleDateString("ja-JP", dateOpts)
                     : "";
 
-                const newHTML = `
-                    <div style="flex: 1 1 auto; min-width: 0; padding: 0 4px 0 8px; display: flex; align-items: center; gap: 6px; overflow: hidden;">
-                        <span class="item-icon-small" style="width: 18px; height: 18px; flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; line-height: 1;">${iconHtml}</span>
-                        <span class="item-name-text" style="line-height: 1.4;">${safeDisplayName}</span>
-                    </div>
-                    <span class="item-type-text" style="flex: 0 0 130px; padding-left: 8px;">${typeLabel}</span>
-                    <span class="item-size-text" style="flex: 0 0 100px; padding-left: 8px;">${size}</span>
-                    <span class="item-date-text" style="flex: 0 0 140px; padding-left: 8px;">${modifiedStr}</span>
-                `;
-                if (item.innerHTML !== newHTML) {
-                    item.innerHTML = newHTML;
+                const nextRenderKey = `details|${iconChar}|${displayName}|${typeLabel}|${size}|${modifiedStr}`;
+                if (hasInlineInput || item.dataset.renderKey !== nextRenderKey) {
+                    item.dataset.renderKey = nextRenderKey;
+                    item.innerHTML = `<div style="flex: 1 1 auto; min-width: 0; padding: 0 4px 0 8px; display: flex; align-items: center; gap: 6px; overflow: hidden;"><span class="item-icon-small" style="width: 18px; height: 18px; flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; line-height: 1;">${iconHtml}</span><span class="item-name-text" style="line-height: 1.4;">${safeDisplayName}</span></div><span class="item-type-text" style="flex: 0 0 130px; padding-left: 8px;">${typeLabel}</span><span class="item-size-text" style="flex: 0 0 100px; padding-left: 8px;">${size}</span><span class="item-date-text" style="flex: 0 0 140px; padding-left: 8px;">${modifiedStr}</span>`;
                 }
             } else {
                 item.style.display = "";
@@ -1777,21 +1863,22 @@ export default async function Explorer(root, options = {}) {
                 item.style.position = "";
                 item.style.left = "";
                 item.style.top = "";
-                const newHTML = `
-                    <span class="item-icon-small" style="width: 18px; height: 18px; flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; line-height: 1;">${iconHtml}</span>
-                    <span class="item-name-text">${safeDisplayName}</span>
-                `;
-                if (item.innerHTML !== newHTML) {
-                    item.innerHTML = newHTML;
+
+                const nextRenderKey = `list|${iconChar}|${displayName}`;
+                if (hasInlineInput || item.dataset.renderKey !== nextRenderKey) {
+                    item.dataset.renderKey = nextRenderKey;
+                    item.innerHTML = `<span class="item-icon-small" style="width: 18px; height: 18px; flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; line-height: 1;">${iconHtml}</span><span class="item-name-text">${safeDisplayName}</span>`;
                 }
             }
 
-            // 新規作成された要素の場合のみドロップ等のイベントを設定（実行時に最新のノードを参照）
+            // 新規作成された要素の場合のみドロップ等のイベントを設定（実行時に最新の currentPath と dataset.name から動的解決）
             if (isNew) {
                 item.addEventListener("dragover", (e) => {
-                    const currentItemNode = resolveFS(currentPath)?.[name];
+                    const itemName = item.dataset.name;
+                    const currentItemNode = resolveFS(currentPath)?.[itemName];
                     if (!currentItemNode) return;
-                    const resolved = resolveLinkTarget(currentItemNode, childPath);
+                    const dynamicChildPath = currentPath ? `${currentPath}/${itemName}` : itemName;
+                    const resolved = resolveLinkTarget(currentItemNode, dynamicChildPath);
                     if (!resolved.node || resolved.node.type !== "folder") return;
 
                     e.preventDefault();
@@ -1810,10 +1897,12 @@ export default async function Explorer(root, options = {}) {
 
                 item.addEventListener("drop", async (e) => {
                     item.classList.remove("drag-target");
-                    const currentItemNode = resolveFS(currentPath)?.[name];
+                    const itemName = item.dataset.name;
+                    const currentItemNode = resolveFS(currentPath)?.[itemName];
                     if (!currentItemNode) return;
 
-                    const resolved = resolveLinkTarget(currentItemNode, childPath);
+                    const dynamicChildPath = currentPath ? `${currentPath}/${itemName}` : itemName;
+                    const resolved = resolveLinkTarget(currentItemNode, dynamicChildPath);
                     if (!resolved.node || resolved.node.type !== "folder") return;
 
                     e.preventDefault();
@@ -1914,12 +2003,12 @@ export default async function Explorer(root, options = {}) {
                         { label: "---" },
                         {
                             label: "貼り付け",
-                            disabled: isInsideTrash || !getFSClipboard(),
+                            disabled: isInsideTrash || Boolean(activeSearchQuery) || !getFSClipboard(),
                             action: () => pasteClipboardToExplorer()
                         },
                         { label: "---" },
-                        { label: "新規フォルダ", action: () => createNewItem(currentPath, listContainer, () => render(currentPath), "folder"), disabled: isInsideTrash },
-                        { label: "新規テキストファイル", action: () => createNewItem(currentPath, listContainer, () => render(currentPath), "file"), disabled: isInsideTrash }
+                        { label: "新規フォルダ", action: () => createNewItem(currentPath, listContainer, () => render(currentPath), "folder"), disabled: isInsideTrash || Boolean(activeSearchQuery) },
+                        { label: "新規テキストファイル", action: () => createNewItem(currentPath, listContainer, () => render(currentPath), "file"), disabled: isInsideTrash || Boolean(activeSearchQuery) }
                     ];
                 }
 
@@ -2008,7 +2097,6 @@ export default async function Explorer(root, options = {}) {
                     if (items.length > 0) {
                         globalSelected.lastSelected = items[items.length - 1];
                     }
-                    setupRibbon(win, () => currentPath, render, getExplorerMenus());
 
                     const statusBar = win?._statusBar;
                     if (statusBar) {
@@ -2018,42 +2106,61 @@ export default async function Explorer(root, options = {}) {
                 }
 
                 if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c") {
-                    if (globalSelected.items.size > 0 && !isTrashPath(currentPath)) {
+                    const locs = Array.from(globalSelected.items)
+                        .map(el => getItemLocation(el))
+                        .filter(loc => loc?.node && !isTrashPath(loc.parentPath));
+                    if (locs.length > 0) {
                         e.preventDefault();
-                        const names = Array.from(globalSelected.items).map(el => el.dataset.name);
-                        setFSClipboard("copy", currentPath, names);
+                        const parentSet = new Set(locs.map(l => l.parentPath));
+                        if (parentSet.size > 1) {
+                            window.nexser?.windowAPI?.alertWindow("異なるフォルダのアイテムを同時にコピーすることはできません。", { title: "explorer", parentWin: win });
+                            return;
+                        }
+                        setFSClipboard("copy", locs[0].parentPath, locs.map(l => l.name));
                     }
                     return;
                 }
 
                 if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "x") {
-                    if (globalSelected.items.size > 0 && !isTrashPath(currentPath)) {
+                    const locs = Array.from(globalSelected.items)
+                        .map(el => getItemLocation(el))
+                        .filter(loc => loc?.node && !isTrashPath(loc.parentPath) && loc.node.system !== true);
+                    if (locs.length > 0) {
                         e.preventDefault();
-                        const folderNode = resolveFS(currentPath);
-                        const names = Array.from(globalSelected.items)
-                            .map(el => el.dataset.name)
-                            .filter(n => folderNode?.[n]?.system !== true);
-                        if (names.length > 0) setFSClipboard("cut", currentPath, names);
+                        const parentSet = new Set(locs.map(l => l.parentPath));
+                        if (parentSet.size > 1) {
+                            window.nexser?.windowAPI?.alertWindow("異なるフォルダのアイテムを同時に切り取ることはできません。", { title: "explorer", parentWin: win });
+                            return;
+                        }
+                        setFSClipboard("cut", locs[0].parentPath, locs.map(l => l.name));
                     }
                     return;
                 }
 
                 if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v") {
-                    if (!isTrashPath(currentPath)) {
+                    if (!isTrashPath(currentPath) && !activeSearchQuery) {
                         e.preventDefault();
                         await pasteClipboardToExplorer();
                     }
                     return;
                 }
 
-                if (e.key === "F2" && globalSelected.items.size === 1 && !isTrashPath(currentPath)) {
-                    e.preventDefault();
+                if (e.key === "F2" && globalSelected.items.size === 1) {
                     const targetEl = Array.from(globalSelected.items)[0];
-                    startExplorerInlineRename(targetEl, targetEl.dataset.name);
+                    const loc = getItemLocation(targetEl);
+                    if (loc?.node && !isTrashPath(loc.parentPath)) {
+                        e.preventDefault();
+                        startExplorerInlineRename(targetEl, loc.name, loc.parentPath);
+                    }
                     return;
                 }
 
                 if ((e.altKey && e.key === "ArrowUp") || e.key === "Backspace") {
+                    if (activeSearchQuery) {
+                        e.preventDefault();
+                        render(currentPath);
+                        return;
+                    }
                     const isAtRoot = currentPath === "" || currentPath === "C:" || currentPath === "C" || currentPath === "C:/";
                     if (!isAtRoot) {
                         e.preventDefault();
@@ -2069,10 +2176,9 @@ export default async function Explorer(root, options = {}) {
                     e.preventDefault();
                     if (globalSelected.items.size === 0) return;
 
-                    globalSelected.items.forEach(selectedItem => {
-                        const name = selectedItem.dataset.name;
-                        const node = resolveFS(currentPath)?.[name];
-                        if (node) openFSItem(name, node, currentPath);
+                    Array.from(globalSelected.items).forEach(selectedItem => {
+                        const loc = getItemLocation(selectedItem);
+                        if (loc?.node) openFSItem(loc.name, loc.node, loc.parentPath);
                     });
                 }
 
@@ -2080,19 +2186,35 @@ export default async function Explorer(root, options = {}) {
                     e.preventDefault();
                     if (globalSelected.items.size === 0) return;
 
-                    const itemNames = Array.from(globalSelected.items).map(item => item.dataset.name);
-                    globalSelected.items.clear();
+                    const selectedLocs = Array.from(globalSelected.items)
+                        .map(item => getItemLocation(item))
+                        .filter(loc => Boolean(loc?.node));
+                    if (selectedLocs.length === 0) return;
 
-                    const isInsideTrash = isTrashPath(currentPath);
+                    const trashLocs = selectedLocs.filter(loc => isTrashPath(loc.parentPath));
+                    const normalLocs = selectedLocs.filter(loc => !isTrashPath(loc.parentPath));
 
-                    if (isInsideTrash) {
+                    const executeNormalDeletes = async () => {
+                        if (normalLocs.length === 0) return;
+                        setBulkUpdating(true);
+                        try {
+                            for (const loc of normalLocs) {
+                                await deleteFSItem(loc.parentPath, loc.name, null, false);
+                            }
+                            await forceSave();
+                        } finally {
+                            setBulkUpdating(false);
+                        }
+                    };
+
+                    if (trashLocs.length > 0) {
                         const msg = `
                             <div style="padding:10px; font-size:13px;">
-                                選択した ${itemNames.length} 個のアイテムを完全に消去しますか？<br>
+                                選択した ${trashLocs.length} 個のゴミ箱アイテムを完全に消去しますか？<br>
                                 <small style="color:#ff4444;">※この操作は取り消せません。</small>
                             </div>`;
 
-                        const confirmWin = window.nexser?.windowAPI?.showModalWindow("完全削除の確認", msg, {
+                        window.nexser?.windowAPI?.showModalWindow("完全削除の確認", msg, {
                             width: 320,
                             height: 200,
                             taskbar: false,
@@ -2102,41 +2224,38 @@ export default async function Explorer(root, options = {}) {
                                 {
                                     label: "削除",
                                     action: async () => {
-                                        const targetNode = resolveFS(currentPath);
                                         let hasProtectedFiles = false;
-
                                         setBulkUpdating(true);
                                         try {
-                                            if (targetNode) {
-                                                for (const name of itemNames) {
-                                                    const item = targetNode[name];
-                                                    if (item) {
-                                                        try {
-                                                            if (item.system === true) {
-                                                                throw new Error("Protected system item");
-                                                            }
-                                                            const cleanName = name.replace(/^\d+_/, "");
-                                                            const originalPath = item.originalPath ? `${item.originalPath}/${cleanName}` : cleanName;
-                                                            const deleted = delete targetNode[name];
-                                                            if (!deleted) throw new Error("Blocked by Proxy");
-
-                                                            await deleteFileContentRecursive(`${currentPath}/${name}`);
-                                                            await markDefaultDeleted(originalPath);
-                                                        } catch (e) {
-                                                            hasProtectedFiles = true;
-                                                        }
+                                            for (const loc of trashLocs) {
+                                                const targetNode = resolveFS(loc.parentPath);
+                                                const item = targetNode?.[loc.name];
+                                                if (!item) continue;
+                                                try {
+                                                    if (item.system === true) {
+                                                        throw new Error("Protected system item");
                                                     }
+                                                    const cleanName = loc.name.replace(/^\d+_/, "");
+                                                    const originalPath = item.originalPath ? `${item.originalPath}/${cleanName}` : cleanName;
+                                                    const deleted = delete targetNode[loc.name];
+                                                    if (!deleted) throw new Error("Blocked by Proxy");
+
+                                                    await deleteFileContentRecursive(loc.fullPath);
+                                                    await markDefaultDeleted(originalPath);
+                                                } catch (e) {
+                                                    hasProtectedFiles = true;
                                                 }
                                             }
-
+                                            for (const loc of normalLocs) {
+                                                await deleteFSItem(loc.parentPath, loc.name, null, false);
+                                            }
                                             await forceSave();
                                         } finally {
                                             setBulkUpdating(false);
                                         }
 
-                                        closeModal(confirmWin);
                                         window.dispatchEvent(new Event("fs-updated"));
-                                        render(currentPath);
+                                        refreshCurrentView();
 
                                         if (hasProtectedFiles) {
                                             window.nexser?.windowAPI?.alertWindow("一部のアイテムは保護されているため削除できませんでした。", { title: "システム保護" });
@@ -2145,24 +2264,14 @@ export default async function Explorer(root, options = {}) {
                                 },
                                 {
                                     label: "キャンセル",
-                                    action: () => {
-                                        closeModal(confirmWin);
-                                    }
+                                    action: null
                                 }
                             ]
                         });
                     } else {
-                        setBulkUpdating(true);
-                        try {
-                            for (const name of itemNames) {
-                                await deleteFSItem(currentPath, name, null, false);
-                            }
-                            await forceSave();
-                        } finally {
-                            setBulkUpdating(false);
-                        }
+                        await executeNormalDeletes();
                         window.dispatchEvent(new Event("fs-updated"));
-                        render(currentPath);
+                        refreshCurrentView();
                     }
                 }
             });
@@ -2337,8 +2446,8 @@ export default async function Explorer(root, options = {}) {
         }
     }
 
-    function startExplorerInlineRename(itemEl, oldName) {
-        const node = resolveFS(currentPath)?.[oldName];
+    function startExplorerInlineRename(itemEl, oldName, targetParentPath = currentPath) {
+        const node = resolveFS(targetParentPath)?.[oldName];
         if (!node || node.system === true) {
             window.nexser?.windowAPI?.alertWindow(`「${oldName}」は保護されているため名前を変更できません。`, { title: "システム保護", width: 350, height: 140 });
             return;
@@ -2372,13 +2481,13 @@ export default async function Explorer(root, options = {}) {
             const nextName = input.value.trim();
             if (!nextName || nextName === oldName) {
                 isDone = true;
-                render(currentPath);
+                refreshCurrentView();
                 return;
             }
 
-            const res = await renameFSItem(currentPath, oldName, nextName);
+            const res = await renameFSItem(targetParentPath, oldName, nextName);
             isDone = true;
-            render(currentPath);
+            refreshCurrentView();
 
             if (!res.ok) {
                 window.nexser?.windowAPI?.alertWindow(res.error, { width: 360, height: 160 });
@@ -2397,7 +2506,7 @@ export default async function Explorer(root, options = {}) {
             } else if (e.key === "Escape") {
                 e.preventDefault();
                 isDone = true;
-                render(currentPath);
+                refreshCurrentView();
             }
         });
         input.addEventListener("blur", commit);
@@ -2586,6 +2695,15 @@ export default async function Explorer(root, options = {}) {
         if (!showSidebar) return;
 
         if (!sidebarInitialized) {
+            // 再構築前にユーザーが展開していたフォルダ一覧とスクロール位置を退避
+            const expandedParents = new Set();
+            sidebarContainer.querySelectorAll(".sidebar-sub-container").forEach(sub => {
+                if (sub.style.display === "block" && sub.dataset.parent) {
+                    expandedParents.add(sub.dataset.parent);
+                }
+            });
+            const prevScrollTop = sidebarContainer.firstElementChild?.scrollTop || 0;
+
             sidebarInitialized = true;
             sidebarContainer.innerHTML = "";
 
@@ -2613,32 +2731,72 @@ export default async function Explorer(root, options = {}) {
 
             sidebarContent.appendChild(treeRootContainer);
             sidebarContainer.appendChild(sidebarContent);
+
+            // 退避していた展開状態とスクロール位置を復元
+            expandedParents.forEach(parentKey => {
+                const sub = sidebarContainer.querySelector(`.sidebar-sub-container[data-parent="${escapeSelectorAttr(parentKey)}"]`);
+                if (sub) {
+                    sub.style.display = "block";
+                    const arrow = sub.previousElementSibling?.querySelector(".sidebar-arrow");
+                    if (arrow) arrow.textContent = "▼";
+                }
+            });
+            sidebarContent.scrollTop = prevScrollTop;
         }
 
         updateSidebarSelection(currentPath);
     }
 
     const renderSearchResults = async (query) => {
+        if (!isAlive() || !listContainer) return;
+        // 進行中の非同期 render() が完了して検索結果を上書きするレースを防止
+        renderSeq++;
+        activeSearchQuery = query;
+
+        // 検索切替時に古い選択状態を完全にクリア
+        if (globalSelected.items.size > 0) {
+            globalSelected.items.forEach(i => i.classList.remove("selected"));
+            globalSelected.items.clear();
+            globalSelected.lastSelected = null;
+        }
+
         listContainer.innerHTML = "";
+        listContainer.style.display = "block";
+        listContainer.style.padding = "0";
 
         if (pathLabel) {
             setupPathInput(pathLabel, `検索: 「${query}」の検索結果`, (newPath) => navigateTo(newPath), () => render(currentPath));
         }
 
         const rootNode = resolveFS(currentPath);
+        if (!rootNode) {
+            render("C:/Desktop");
+            return;
+        }
+
         const results = searchFS(rootNode, query, currentPath, showHidden);
+        const statusBar = win?._statusBar;
+        if (statusBar) {
+            statusBar.textContent = `検索結果: ${results.length} 件`;
+        }
 
         if (results.length === 0) {
             listContainer.innerHTML = `<div class="no-result-message" style="padding:10px; font-size:12px; color:#666;">一致する項目はありません。</div>`;
             return;
         }
 
+        const frag = document.createDocumentFragment();
         results.forEach(res => {
+            const parentPath = res.path.split("/").slice(0, -1).join("/") || "C:";
             const item = document.createElement("div");
-            item.className = `explorer-item search-result-item ${viewMode}-view`;
+            // 検索結果はパスを併記するため list-view レイアウトで統一し、イベントは listContainer 委譲に一本化
+            item.className = "explorer-item search-result-item list-view";
             item.dataset.name = res.name;
+            item.dataset.parentPath = parentPath;
+            item.dataset.fullPath = res.path;
 
-            if (res.node.hidden) {
+            const isCut = isPathCutInClipboard(parentPath, res.name);
+            if (res.node.hidden || isCut) {
                 item.style.opacity = "0.5";
             }
 
@@ -2653,22 +2811,9 @@ export default async function Explorer(root, options = {}) {
                 <span style="color:#888; font-size:10px; margin-left:8px;">(${escapeHTML(res.path)})</span>
             `;
 
-            listContainer.appendChild(item);
-
-            item.onclick = (e) => {
-                if (!e.ctrlKey) {
-                    globalSelected.items.forEach(i => i.classList.remove("selected"));
-                    globalSelected.items.clear();
-                }
-                item.classList.add("selected");
-                globalSelected.items.add(item);
-            };
-
-            item.ondblclick = () => {
-                const parentPath = res.path.split("/").slice(0, -1).join("/");
-                openFSItem(res.name, res.node, parentPath);
-            };
+            frag.appendChild(item);
         });
+        listContainer.appendChild(frag);
     };
 
     /**
@@ -2836,6 +2981,10 @@ export default async function Explorer(root, options = {}) {
     // ------------------------
     function getExplorerMenus() {
         const isInsideTrash = isTrashPath(currentPath);
+        const getSelectedLocs = () => Array.from(globalSelected.items)
+            .map(el => getItemLocation(el))
+            .filter(loc => Boolean(loc?.node));
+
         return [
             {
                 title: "File",
@@ -2843,28 +2992,24 @@ export default async function Explorer(root, options = {}) {
                     {
                         label: isInsideTrash ? "元に戻す" : "開く",
                         action: async () => {
-                            if (globalSelected.items.size === 0) return;
-
-                            const items = Array.from(globalSelected.items);
+                            const locs = getSelectedLocs();
+                            if (locs.length === 0) return;
 
                             if (isInsideTrash) {
-                                const itemNames = items.map(el => el.dataset.name);
                                 setBulkUpdating(true);
                                 try {
-                                    for (const name of itemNames) {
-                                        await restoreFSItem(name, null, false);
+                                    for (const loc of locs) {
+                                        await restoreFSItem(loc.name, null, false);
                                     }
                                     await forceSave();
                                 } finally {
                                     setBulkUpdating(false);
                                 }
                                 window.dispatchEvent(new Event("fs-updated"));
-                                render(currentPath);
+                                refreshCurrentView();
                             } else {
-                                items.forEach(selectedItem => {
-                                    const name = selectedItem.dataset.name;
-                                    const node = resolveFS(currentPath)?.[name];
-                                    if (node) openFSItem(name, node, currentPath);
+                                locs.forEach(loc => {
+                                    openFSItem(loc.name, loc.node, loc.parentPath);
                                 });
                             }
                         },
@@ -2873,57 +3018,73 @@ export default async function Explorer(root, options = {}) {
                     {
                         label: "切り取り",
                         action: () => {
-                            const folderNode = resolveFS(currentPath);
-                            const names = Array.from(globalSelected.items)
-                                .map(el => el.dataset.name)
-                                .filter(n => folderNode?.[n]?.system !== true);
-                            if (names.length > 0) setFSClipboard("cut", currentPath, names);
+                            const locs = getSelectedLocs().filter(loc => !isTrashPath(loc.parentPath) && loc.node.system !== true);
+                            if (locs.length === 0) return;
+                            const parentSet = new Set(locs.map(l => l.parentPath));
+                            if (parentSet.size > 1) {
+                                window.nexser?.windowAPI?.alertWindow("異なるフォルダのアイテムを同時に切り取ることはできません。", { title: "explorer", parentWin: win });
+                                return;
+                            }
+                            setFSClipboard("cut", locs[0].parentPath, locs.map(l => l.name));
                         },
-                        disabled: () => globalSelected.items.size === 0 || isInsideTrash
+                        disabled: () => {
+                            if (globalSelected.items.size === 0 || isInsideTrash) return true;
+                            const locs = getSelectedLocs().filter(loc => !isTrashPath(loc.parentPath) && loc.node.system !== true);
+                            return locs.length === 0;
+                        }
                     },
                     {
                         label: "コピー",
                         action: () => {
-                            const names = Array.from(globalSelected.items).map(el => el.dataset.name);
-                            if (names.length > 0) setFSClipboard("copy", currentPath, names);
+                            const locs = getSelectedLocs().filter(loc => !isTrashPath(loc.parentPath));
+                            if (locs.length === 0) return;
+                            const parentSet = new Set(locs.map(l => l.parentPath));
+                            if (parentSet.size > 1) {
+                                window.nexser?.windowAPI?.alertWindow("異なるフォルダのアイテムを同時にコピーすることはできません。", { title: "explorer", parentWin: win });
+                                return;
+                            }
+                            setFSClipboard("copy", locs[0].parentPath, locs.map(l => l.name));
                         },
-                        disabled: () => globalSelected.items.size === 0 || isInsideTrash
+                        disabled: () => {
+                            if (globalSelected.items.size === 0 || isInsideTrash) return true;
+                            const locs = getSelectedLocs().filter(loc => !isTrashPath(loc.parentPath));
+                            return locs.length === 0;
+                        }
                     },
                     {
                         label: "貼り付け",
                         action: () => pasteClipboardToExplorer(),
-                        disabled: () => isInsideTrash || !getFSClipboard()
+                        disabled: () => isInsideTrash || Boolean(activeSearchQuery) || !getFSClipboard()
                     },
                     {
                         label: "名前の変更",
                         action: () => {
                             if (globalSelected.items.size !== 1) return;
                             const targetEl = Array.from(globalSelected.items)[0];
-                            startExplorerInlineRename(targetEl, targetEl.dataset.name);
+                            const loc = getItemLocation(targetEl);
+                            if (loc?.node && !isTrashPath(loc.parentPath)) {
+                                startExplorerInlineRename(targetEl, loc.name, loc.parentPath);
+                            }
                         },
                         disabled: () => {
-                            if (globalSelected.items.size !== 1 || isInsideTrash) return true;
-                            const name = Array.from(globalSelected.items)[0].dataset.name;
-                            return resolveFS(currentPath)?.[name]?.system === true;
+                            if (globalSelected.items.size !== 1) return true;
+                            const loc = getItemLocation(Array.from(globalSelected.items)[0]);
+                            return !loc?.node || isTrashPath(loc.parentPath) || loc.node.system === true;
                         }
                     },
                     {
                         label: "ショートカットの作成",
                         action: async () => {
-                            if (globalSelected.items.size === 0) return;
+                            if (globalSelected.items.size === 0 || activeSearchQuery) return;
                             const folderNode = resolveFS(currentPath);
                             if (!folderNode) return;
 
-                            globalSelected.items.forEach(selectedItem => {
-                                const name = selectedItem.dataset.name;
-                                const baseName = `${name} のショートカット`;
+                            getSelectedLocs().forEach(loc => {
+                                const baseName = `${loc.name} のショートカット`;
                                 const uniqueName = getUniqueName(folderNode, baseName);
+                                const realTargetPath = loc.node.type === "link" ? loc.node.target : loc.fullPath;
+                                const inheritedIcon = loc.node.icon || resolveFS(realTargetPath)?.icon || null;
 
-                                const fullTargetPath = currentPath ? `${currentPath}/${name}` : name;
-                                const itemNode = resolveFS(currentPath)?.[name];
-                                const realTargetPath = itemNode && itemNode.type === "link" ? itemNode.target : fullTargetPath;
-
-                                const inheritedIcon = itemNode?.icon || resolveFS(realTargetPath)?.icon || null;
                                 folderNode[uniqueName] = {
                                     type: "link",
                                     target: realTargetPath,
@@ -2935,12 +3096,12 @@ export default async function Explorer(root, options = {}) {
                             window.dispatchEvent(new Event("fs-updated"));
                             render(currentPath);
                         },
-                        disabled: () => globalSelected.items.size === 0 || isInsideTrash
+                        disabled: () => globalSelected.items.size === 0 || isInsideTrash || Boolean(activeSearchQuery)
                     },
                     {
                         label: "新規フォルダ",
                         action: () => createNewItem(currentPath, listContainer, () => render(currentPath), "folder"),
-                        disabled: () => isInsideTrash
+                        disabled: () => isInsideTrash || Boolean(activeSearchQuery)
                     },
                     {
                         label: isInsideTrash ? "ゴミ箱を空にする" : "新規テキストファイル",
@@ -2950,23 +3111,26 @@ export default async function Explorer(root, options = {}) {
                             } else {
                                 createNewItem(currentPath, listContainer, () => render(currentPath), "file");
                             }
-                        }
+                        },
+                        disabled: () => !isInsideTrash && Boolean(activeSearchQuery)
                     },
                     {
                         label: isInsideTrash ? "完全に削除" : "選択アイテムを削除",
                         action: async () => {
-                            if (globalSelected.items.size === 0) return;
+                            const selectedLocs = getSelectedLocs();
+                            if (selectedLocs.length === 0) return;
 
-                            const itemNames = Array.from(globalSelected.items).map(item => item.dataset.name);
+                            const trashLocs = selectedLocs.filter(loc => isTrashPath(loc.parentPath));
+                            const normalLocs = selectedLocs.filter(loc => !isTrashPath(loc.parentPath));
 
-                            if (isInsideTrash) {
+                            if (trashLocs.length > 0) {
                                 const msg = `
                                     <div style="padding:10px; font-size:13px;">
-                                        選択した ${itemNames.length} 個のアイテムを完全に消去しますか？<br>
+                                        選択した ${trashLocs.length} 個のゴミ箱アイテムを完全に消去しますか？<br>
                                         <small style="color:#ff4444;">※この操作は取り消せません。</small>
                                     </div>`;
 
-                                const confirmWin = window.nexser?.windowAPI?.showModalWindow("完全削除の確認", msg, {
+                                window.nexser?.windowAPI?.showModalWindow("完全削除の確認", msg, {
                                     width: 320,
                                     height: 200,
                                     taskbar: false,
@@ -2976,41 +3140,38 @@ export default async function Explorer(root, options = {}) {
                                         {
                                             label: "削除",
                                             action: async () => {
-                                                const targetNode = resolveFS(currentPath);
                                                 let hasProtectedFiles = false;
-
                                                 setBulkUpdating(true);
                                                 try {
-                                                    if (targetNode) {
-                                                        for (const name of itemNames) {
-                                                            const item = targetNode[name];
-                                                            if (item) {
-                                                                try {
-                                                                    if (item.system === true) {
-                                                                        throw new Error("Protected system item");
-                                                                    }
-                                                                    const cleanName = name.replace(/^\d+_/, "");
-                                                                    const originalPath = item.originalPath ? `${item.originalPath}/${cleanName}` : cleanName;
-                                                                    const deleted = delete targetNode[name];
-                                                                    if (!deleted) throw new Error("Blocked by Proxy");
-
-                                                                    await deleteFileContentRecursive(`${currentPath}/${name}`);
-                                                                    await markDefaultDeleted(originalPath);
-                                                                } catch (e) {
-                                                                    hasProtectedFiles = true;
-                                                                }
+                                                    for (const loc of trashLocs) {
+                                                        const targetNode = resolveFS(loc.parentPath);
+                                                        const item = targetNode?.[loc.name];
+                                                        if (!item) continue;
+                                                        try {
+                                                            if (item.system === true) {
+                                                                throw new Error("Protected system item");
                                                             }
+                                                            const cleanName = loc.name.replace(/^\d+_/, "");
+                                                            const originalPath = item.originalPath ? `${item.originalPath}/${cleanName}` : cleanName;
+                                                            const deleted = delete targetNode[loc.name];
+                                                            if (!deleted) throw new Error("Blocked by Proxy");
+
+                                                            await deleteFileContentRecursive(loc.fullPath);
+                                                            await markDefaultDeleted(originalPath);
+                                                        } catch (e) {
+                                                            hasProtectedFiles = true;
                                                         }
                                                     }
-
+                                                    for (const loc of normalLocs) {
+                                                        await deleteFSItem(loc.parentPath, loc.name, null, false);
+                                                    }
                                                     await forceSave();
                                                 } finally {
                                                     setBulkUpdating(false);
                                                 }
 
-                                                closeModal(confirmWin);
                                                 window.dispatchEvent(new Event("fs-updated"));
-                                                render(currentPath);
+                                                refreshCurrentView();
 
                                                 if (hasProtectedFiles) {
                                                     window.nexser?.windowAPI?.alertWindow("一部のアイテムは保護されているため削除できませんでした。", { title: "システム保護" });
@@ -3019,24 +3180,22 @@ export default async function Explorer(root, options = {}) {
                                         },
                                         {
                                             label: "キャンセル",
-                                            action: () => {
-                                                closeModal(confirmWin);
-                                            }
+                                            action: null
                                         }
                                     ]
                                 });
                             } else {
                                 setBulkUpdating(true);
                                 try {
-                                    for (const name of itemNames) {
-                                        await deleteFSItem(currentPath, name, null, false);
+                                    for (const loc of normalLocs) {
+                                        await deleteFSItem(loc.parentPath, loc.name, null, false);
                                     }
                                     await forceSave();
                                 } finally {
                                     setBulkUpdating(false);
                                 }
                                 window.dispatchEvent(new Event("fs-updated"));
-                                render(currentPath);
+                                refreshCurrentView();
                             }
                         },
                         disabled: () => globalSelected.items.size === 0
@@ -3047,32 +3206,25 @@ export default async function Explorer(root, options = {}) {
                             if (globalSelected.items.size === 0) return;
 
                             const firstItem = Array.from(globalSelected.items)[0];
-                            const name = firstItem.dataset.name;
-                            const node = resolveFS(currentPath)?.[name];
+                            const loc = getItemLocation(firstItem);
 
-                            if (node && node.type === "file") {
-                                openWithDialog(`${currentPath}/${name}`, node);
+                            if (loc?.node && loc.node.type === "file") {
+                                openWithDialog(loc.fullPath, loc.node);
                             } else {
                                 window.nexser?.windowAPI?.alertWindow("このアイテムはプログラムから開くことができません。", { title: "explorer" });
                             }
                         },
                         disabled: () => {
-                            if (globalSelected.items.size !== 1 || isInsideTrash) return true;
-                            const firstItem = Array.from(globalSelected.items)[0];
-                            const node = resolveFS(currentPath)?.[firstItem.dataset.name];
-                            return !node || node.type !== "file";
+                            if (globalSelected.items.size !== 1) return true;
+                            const loc = getItemLocation(Array.from(globalSelected.items)[0]);
+                            return !loc?.node || isTrashPath(loc.parentPath) || loc.node.type !== "file";
                         }
                     },
                     {
                         label: "プロパティ",
                         action: () => {
-                            if (globalSelected.items.size === 0) return;
-
-                            globalSelected.items.forEach(selectedItem => {
-                                const name = selectedItem.dataset.name;
-                                const node = resolveFS(currentPath)?.[name];
-                                const fullPath = currentPath ? `${currentPath}/${name}` : name;
-                                if (node) showProperties(name, node, fullPath);
+                            getSelectedLocs().forEach(loc => {
+                                showProperties(loc.name, loc.node, loc.fullPath);
                             });
                         },
                         disabled: () => globalSelected.items.size === 0
@@ -3165,7 +3317,7 @@ export default async function Explorer(root, options = {}) {
         ];
     }
 
-    setupRibbon(win, () => currentPath, render, getExplorerMenus());
+    syncExplorerRibbon(true);
 
     render(currentPath);
 
@@ -3173,12 +3325,23 @@ export default async function Explorer(root, options = {}) {
     const handleFsUpdated = () => {
         if (!isAlive() || renderScheduled) return;
         renderScheduled = true;
-        const pathToRender = currentPath;
         requestAnimationFrame(() => {
             renderScheduled = false;
             if (!isAlive()) return;
             sidebarInitialized = false;
-            render(pathToRender);
+            if (win) win._treePanelDirty = true;
+            refreshCurrentView();
+        });
+    };
+
+    const handleClipboardUpdated = () => {
+        if (!isAlive() || !listContainer) return;
+        listContainer.querySelectorAll(".explorer-item").forEach(el => {
+            const loc = getItemLocation(el);
+            if (!loc) return;
+            const isHidden = Boolean(loc.node?.hidden);
+            const isCut = isPathCutInClipboard(loc.parentPath, loc.name);
+            el.style.opacity = (isHidden || isCut) ? "0.5" : "1";
         });
     };
 
@@ -3228,7 +3391,7 @@ export default async function Explorer(root, options = {}) {
         win._fsWatcherInstalled = true;
         window.addEventListener("fs-renamed", handleFsRenamed);
         window.addEventListener("fs-updated", handleFsUpdated);
-        window.addEventListener("clipboard-updated", handleFsUpdated);
+        window.addEventListener("clipboard-updated", handleClipboardUpdated);
     }
 
     return {
@@ -3239,6 +3402,7 @@ export default async function Explorer(root, options = {}) {
             forwardStack = forwardStack.map(replacePrefix);
             currentPath = updatedPath;
             sidebarInitialized = false;
+            if (win) win._treePanelDirty = true;
             updateTitle_explorer(currentPath);
             render(currentPath);
         },
@@ -3251,7 +3415,11 @@ export default async function Explorer(root, options = {}) {
             }
             window.removeEventListener("fs-renamed", handleFsRenamed);
             window.removeEventListener("fs-updated", handleFsUpdated);
-            window.removeEventListener("clipboard-updated", handleFsUpdated);
+            window.removeEventListener("clipboard-updated", handleClipboardUpdated);
+            if (win) {
+                win._fsWatcherInstalled = false;
+                win._treePanelDirty = false;
+            }
 
             document.removeEventListener("mousemove", handleGlobalMouseMove);
             document.removeEventListener("mouseup", handleGlobalMouseUp);
@@ -3298,9 +3466,9 @@ function resetExplorerGlobalResources() {
     terminateExplorerWorker();
     nodeSizeCache.clear();
     for (const [propPath, propWin] of Object.entries(propertyWindows)) {
-        if (propWin?._propObserver) {
-            try { propWin._propObserver.disconnect(); } catch (_) { }
-            propWin._propObserver = null;
+        if (typeof propWin?._propUnsub === "function") {
+            try { propWin._propUnsub(); } catch (_) { }
+            propWin._propUnsub = null;
         }
         delete propertyWindows[propPath];
     }
@@ -3310,6 +3478,23 @@ if (typeof window !== "undefined" && !window._explorerLifecycleHooksInstalled) {
     window._explorerLifecycleHooksInstalled = true;
     window.addEventListener("nexser-logoff", resetExplorerGlobalResources);
     window.addEventListener("nexser-bsod", resetExplorerGlobalResources);
+    // ファイルの追加・削除・変更時に親フォルダの合算サイズキャッシュを確実に無効化
+    window.addEventListener("fs-updated", () => nodeSizeCache.clear());
+}
+
+function getDirectFileSize(node) {
+    if (!node || typeof node !== "object") return 0;
+    if (node.content instanceof Blob) return node.content.size;
+    if (node.content instanceof ArrayBuffer || ArrayBuffer.isView(node.content)) {
+        return node.content.byteLength || 0;
+    }
+    if (typeof node.size === "number" && Number.isFinite(node.size) && node.size >= 0) {
+        return node.size;
+    }
+    if (typeof node.content === "string" && node.content !== "__EXTERNAL_DATA__") {
+        return node.content.length;
+    }
+    return 0;
 }
 
 function getExplorerWorker() {
@@ -3341,8 +3526,9 @@ export function calcNodeSize(node, path = "") {
             resolve(typeof node.target === "string" ? node.target.length : 0);
             return;
         }
-        if (node.content instanceof Blob) {
-            resolve(node.content.size);
+        // 単一ファイル・アプリは O(1) で即時解決し不要な Worker 通信を省略
+        if (node.type === "file" || node.type === "app") {
+            resolve(getDirectFileSize(node));
             return;
         }
 
@@ -3353,7 +3539,7 @@ export function calcNodeSize(node, path = "") {
         }
 
         try {
-            const safeNodePayload = sanitizeForWorker(node);
+            const safeNodePayload = sanitizeForWorker(node, new WeakSet());
             const worker = getExplorerWorker();
             if (!worker) {
                 resolve(0);
@@ -3368,42 +3554,47 @@ export function calcNodeSize(node, path = "") {
             worker.postMessage({ type: "CALC_SIZE", payload: { node: safeNodePayload, path }, id });
         } catch (err) {
             console.warn("Worker postMessage fallback used:", err);
-            const fallbackSize = node.type === "file"
-                ? (typeof node.size === "number" ? node.size : (node.content?.length || 0))
-                : (node.size || 0);
+            const fallbackSize = typeof node.size === "number" ? node.size : 0;
             nodeSizeCache.set(cacheKey, fallbackSize);
             resolve(fallbackSize);
         }
     });
 }
 
-function sanitizeForWorker(n) {
+function sanitizeForWorker(n, visited = new WeakSet()) {
     if (!n || typeof n !== "object") return n;
+    if (visited.has(n)) return null;
+    visited.add(n);
 
-    if (n.type === "file") {
+    if (n.type === "file" || n.type === "app") {
         return {
-            type: "file",
-            size: typeof n.size === "number" ? n.size : (typeof n.content === "string" ? n.content.length : 0)
+            type: n.type,
+            size: getDirectFileSize(n)
+        };
+    }
+    if (n.type === "link") {
+        return {
+            type: "link",
+            target: typeof n.target === "string" ? n.target : ""
         };
     }
 
-    const sanitized = Array.isArray(n) ? [] : {};
+    const sanitized = { type: n.type || "folder" };
 
     for (const key of Object.keys(n)) {
-        if (typeof n[key] === "function") continue;
+        if (isSystemMetaKey(key)) continue;
+        const child = n[key];
+        if (!child || typeof child !== "object" || typeof child === "function") continue;
 
-        if (n[key] && typeof n[key] === "object") {
-            if (n[key] instanceof Blob) {
-                sanitized[key] = { type: "file", size: n[key].size };
-            } else {
-                try {
-                    sanitized[key] = sanitizeForWorker(n[key]);
-                } catch (e) {
-                    continue;
-                }
-            }
+        if (child instanceof Blob) {
+            sanitized[key] = { type: "file", size: child.size };
         } else {
-            sanitized[key] = n[key];
+            try {
+                const sub = sanitizeForWorker(child, visited);
+                if (sub) sanitized[key] = sub;
+            } catch (e) {
+                continue;
+            }
         }
     }
     return sanitized;
@@ -3527,24 +3718,49 @@ function getDecodedContent(content) {
  * アイテムのプロパティを表示する
  */
 export async function showProperties(name, node, path) {
-    if (propertyWindows[path]) {
+    if (propertyWindows[path] && propertyWindows[path].isConnected) {
         window.nexser?.windowAPI?.bringToFront(propertyWindows[path]);
         return;
     }
 
     const size = await calcNodeSize(node, path);
+    if (isKernelHaltedOrLoggingOff()) return;
+
     const formattedSize = formatSize(size);
     const parentPath = path.split("/").slice(0, -1).join("/") || "(root)";
     const iconChar = getIcon(name, node, path);
     const iconHtml = renderIconHTML(iconChar, "36px");
 
+    const isProtectedSystem = node?.system === true;
     const isUrl = name.toLowerCase().endsWith(".url") && node.type === "file";
     let urlValue = "";
+    let urlLoadFailed = false;
+    let rawUrlSource = node.content;
 
-    const rawContent = getDecodedContent(node.content);
-    if (isUrl && typeof rawContent === "string") {
-        const match = rawContent.match(/URL=(.+)/i);
-        urlValue = match ? match[1].trim() : rawContent.trim();
+    if (isUrl) {
+        try {
+            if (node.content === "__EXTERNAL_DATA__") {
+                const loaded = await readFileContent(path);
+                if (loaded instanceof Blob) {
+                    rawUrlSource = await loaded.text();
+                } else if (loaded instanceof ArrayBuffer || ArrayBuffer.isView(loaded)) {
+                    rawUrlSource = new TextDecoder().decode(loaded);
+                } else if (typeof loaded === "string") {
+                    rawUrlSource = loaded;
+                } else {
+                    rawUrlSource = "";
+                    urlLoadFailed = true;
+                }
+            }
+            const rawContent = getDecodedContent(rawUrlSource);
+            if (typeof rawContent === "string") {
+                const match = rawContent.match(/URL=(.+)/i);
+                urlValue = match ? match[1].trim() : rawContent.trim();
+            }
+        } catch (err) {
+            console.error("[Explorer] Failed to read .url content:", err);
+            urlLoadFailed = true;
+        }
     }
 
     const dateOpts = { year: "numeric", month: "long", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" };
@@ -3556,6 +3772,7 @@ export async function showProperties(name, node, path) {
     const safeUrlValue = escapeHTML(urlValue);
     const safeParentPath = escapeHTML(parentPath);
     const safeTypeLabel = escapeHTML(node.type === "folder" ? "ファイル フォルダー" : (node.type || "不明"));
+    const disableUrlEdit = isProtectedSystem || urlLoadFailed;
 
     const msg = `
         <div style="padding:15px; font-size:12px; line-height:1.8; user-select:none; font-family: 'Segoe UI', Tahoma, sans-serif;">
@@ -3567,7 +3784,7 @@ export async function showProperties(name, node, path) {
             
             <table style="width:100%; border-collapse:collapse;">
                 <tr><td style="width:85px; color:#333;">ファイルの種類:</td><td style="color:#000;">${safeTypeLabel}</td></tr>
-                ${isUrl ? `<tr><td style="color:#333;">URL:</td><td><input type="text" id="prop-url-input" value="${safeUrlValue}" style="width:100%; border:1px solid #ccc; padding:2px;"></td></tr>` : ""}
+                ${isUrl ? `<tr><td style="color:#333;">URL:</td><td><input type="text" id="prop-url-input" value="${safeUrlValue}" ${disableUrlEdit ? "disabled" : ""} style="width:100%; border:1px solid #ccc; padding:2px;"></td></tr>` : ""}
                 <tr><td style="color:#333;">場所:</td><td style="color:#000;">${safeParentPath}</td></tr>
                 <tr><td style="color:#333;">サイズ:</td><td style="color:#000;">${formattedSize} (${size.toLocaleString()} バイト)</td></tr>
             </table>
@@ -3576,31 +3793,46 @@ export async function showProperties(name, node, path) {
             
             <table style="width:100%; border-collapse:collapse;">
                 <tr><td style="width:85px; color:#333;">更新日時:</td><td style="color:#000;">${modifiedStr}</td></tr>
-                <tr><td style="color:#333;">属性:</td><td><label><input type="checkbox" id="prop-hidden-checkbox" ${node.hidden ? "checked" : ""}> 隠しファイル</label></td></tr>
+                <tr><td style="color:#333;">属性:</td><td><label><input type="checkbox" id="prop-hidden-checkbox" ${node.hidden ? "checked" : ""} ${isProtectedSystem ? "disabled" : ""}> 隠しファイル${isProtectedSystem ? " (システム保護)" : ""}</label></td></tr>
             </table>
         </div>`;
+
+    let win = null;
+
+    const cleanupPropertyRef = () => {
+        if (propertyWindows[path] === win) {
+            delete propertyWindows[path];
+        }
+        if (win && typeof win._propUnsub === "function") {
+            win._propUnsub();
+            win._propUnsub = null;
+        }
+    };
 
     const dialogButtons = [
         {
             label: "OK",
             action: async () => {
-                if (!assertWritableFS()) {
-                    closeModal(win);
-                    return;
-                }
+                const targetWin = win;
+                cleanupPropertyRef();
+                if (isProtectedSystem || !assertWritableFS()) return;
+
                 let isChanged = false;
 
-                if (isUrl) {
-                    const input = win.querySelector("#prop-url-input");
+                if (isUrl && !urlLoadFailed && targetWin) {
+                    const input = targetWin.querySelector("#prop-url-input");
                     if (input && input.value !== urlValue) {
                         const newContentText = `[InternetShortcut]\r\nURL=${input.value}\r\n`;
 
-                        if (typeof node.content === "string" && node.content.startsWith("data:")) {
+                        if (typeof rawUrlSource === "string" && rawUrlSource.startsWith("data:")) {
                             const bytes = new TextEncoder().encode(newContentText);
-                            const binary = String.fromCharCode(...bytes);
+                            let binary = "";
+                            for (let i = 0; i < bytes.length; i++) {
+                                binary += String.fromCharCode(bytes[i]);
+                            }
                             const base64 = btoa(binary);
 
-                            const mimeMatch = node.content.match(/^data:([^;]+);/);
+                            const mimeMatch = rawUrlSource.match(/^data:([^;]+);/);
                             const mime = mimeMatch ? mimeMatch[1] : "application/octet-stream";
 
                             node.content = `data:${mime};base64,${base64}`;
@@ -3614,7 +3846,7 @@ export async function showProperties(name, node, path) {
                     }
                 }
 
-                const hiddenCheckbox = win.querySelector("#prop-hidden-checkbox");
+                const hiddenCheckbox = targetWin?.querySelector("#prop-hidden-checkbox");
                 if (hiddenCheckbox) {
                     if (hiddenCheckbox.checked !== !!node.hidden) {
                         if (hiddenCheckbox.checked) {
@@ -3628,16 +3860,15 @@ export async function showProperties(name, node, path) {
 
                 if (isChanged) {
                     node.lastModified = Date.now();
+                    await forceSave();
                     window.dispatchEvent(new Event("fs-updated"));
                 }
-
-                closeModal(win);
             }
         },
         {
             label: "キャンセル",
             action: () => {
-                closeModal(win);
+                cleanupPropertyRef();
             }
         }
     ];
@@ -3650,22 +3881,20 @@ export async function showProperties(name, node, path) {
         overlay: false,
         silent: true,
         isHtml: true,
-        buttons: dialogButtons
+        buttons: dialogButtons,
+        onClose: cleanupPropertyRef
     });
 
-    const win = content?.closest(".window") || content;
+    win = content?.closest(".window") || content;
     propertyWindows[path] = win;
 
-    const observer = new MutationObserver(() => {
-        if (!document.body.contains(win)) {
-            delete propertyWindows[path];
-            observer.disconnect();
-            if (win) win._propObserver = null;
-        }
-    });
-    if (win) win._propObserver = observer;
-
-    observer.observe(document.body, { childList: true });
+    if (win && typeof window.nexser?.windowAPI?.on === "function") {
+        win._propUnsub = window.nexser.windowAPI.on("windowDestroyed", (detail) => {
+            if (detail?.element === win || !win.isConnected) {
+                cleanupPropertyRef();
+            }
+        });
+    }
 }
 
 function searchFS(node, query, path = "", showHidden = false, visited = new WeakSet()) {

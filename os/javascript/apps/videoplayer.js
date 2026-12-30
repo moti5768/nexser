@@ -144,15 +144,19 @@ export default function VideoPlayer(root, options = {}) {
     });
 
     /* =========================
-        保存ロジック (syscall経由・Blob直接チャンク保存版)
-     ========================== */
+          保存ロジック (syscall経由・Blob直接チャンク保存版)
+       ========================== */
     async function save() {
         if (!syscall?.writeFile) {
-            return showWarning(root, "システムコール (syscall.writeFile) が利用できません");
+            showWarning(root, "システムコール (syscall.writeFile) が利用できません");
+            return false;
         }
 
         const targetDir = resolveFS("C:/Programs/Movie");
-        if (!targetDir) return showWarning(root, "C:/Programs/Movie が見つかりません");
+        if (!targetDir) {
+            showWarning(root, "C:/Programs/Movie が見つかりません");
+            return false;
+        }
 
         const treatAsNew = !filePath || filePath.toLowerCase().endsWith("videoplayer.app");
 
@@ -164,7 +168,7 @@ export default function VideoPlayer(root, options = {}) {
             if (!treatAsNew) {
                 if (!dirty) {
                     updateTitle();
-                    return;
+                    return true;
                 }
 
                 saveOverlay.style.display = "flex";
@@ -178,7 +182,7 @@ export default function VideoPlayer(root, options = {}) {
                 draftVideo = null;
                 updateTitle();
                 refresh();
-                return;
+                return true;
             }
 
             /* --- 2. 新規保存 --- */
@@ -189,15 +193,15 @@ export default function VideoPlayer(root, options = {}) {
             }
 
             const name = await askFileName(finalName);
-            if (!name) {
+            if (!name || !name.trim()) {
                 updateTitle();
-                return;
+                return false;
             }
             finalName = name.trim();
 
             if (targetDir[finalName]) {
                 showWarning(root, "同名のファイルが存在します");
-                return;
+                return false;
             }
 
             saveOverlay.style.display = "flex";
@@ -216,9 +220,11 @@ export default function VideoPlayer(root, options = {}) {
 
             updateTitle();
             refresh();
+            return true;
         } catch (err) {
             console.error("[VideoPlayer] Save failed:", err);
             showWarning(root, `保存中にエラーが発生しました: ${err.message}`);
+            return false;
         } finally {
             if (saveOverlay) saveOverlay.style.display = "none";
             updateTitle();
@@ -281,8 +287,14 @@ export default function VideoPlayer(root, options = {}) {
     };
 
     function closeWindow() {
-        cleanup(); // ★ 重複コードをまとめ、ここで一括呼び出し
-        if (win) {
+        if (!win) {
+            cleanup();
+            return;
+        }
+        if (typeof window.nexser?.windowAPI?.destroyWindow === "function") {
+            window.nexser.windowAPI.destroyWindow(win);
+        } else {
+            cleanup();
             win.remove();
         }
     }
@@ -291,14 +303,13 @@ export default function VideoPlayer(root, options = {}) {
         if (!dirty) { closeWindow(); return; }
         showConfirm(root, "変更されたビデオが保存されていません。\n保存しますか？",
             async () => {
-                await save();
-                // save() の中で新しいウィンドウに差し替わらない場合のみ閉じる
-                if (document.body.contains(win)) closeWindow();
+                const saved = await save();
+                if (saved && document.body.contains(win)) closeWindow();
             },
             () => {
                 dirty = false; // フラグを落とす
                 updateTitle();
-                closeWindow(); // これでタスクバーも一緒に消える
+                closeWindow(); // destroyWindow 経由でタスクバー・プロセス・イベントを一括破棄
             }
         );
     }

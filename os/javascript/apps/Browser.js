@@ -1,23 +1,34 @@
 // Browser.js
-import { resolveFS } from "../fs-utils.js";
+import { resolveFS, readFileContent } from "../fs-utils.js";
 import { setupRibbon } from "../ribbon.js";
-import { getFileContent } from "../fs-db.js";
 
 export default async function BrowserApp(root, options = {}) {
-    const { path, url } = options;
+    const { path, url, syscall } = options;
     const win = root.closest(".window");
     const titleEl = win?.querySelector(".title-text");
 
     let filePath = path || null;
     let fileNode = filePath ? resolveFS(filePath) : null;
+    const isAppLaunch = !filePath || !fileNode || fileNode.type === "app" || filePath.toLowerCase().endsWith("browser.app");
 
-    // --- 外部データ・ファイル実体の非同期取得処理 ---
-    if (fileNode && fileNode.content === "__EXTERNAL_DATA__") {
+    // --- 外部データ・ファイル実体の非同期取得処理（FSノードへ書き戻さずローカル変数で保持） ---
+    let loadedContent = "";
+    if (!isAppLaunch && filePath) {
         try {
-            fileNode.content = await getFileContent(filePath);
+            const rawData = syscall?.readFile
+                ? await syscall.readFile(filePath)
+                : await readFileContent(filePath);
+
+            if (rawData instanceof Blob) {
+                loadedContent = await rawData.text();
+            } else if (rawData instanceof ArrayBuffer || ArrayBuffer.isView(rawData)) {
+                loadedContent = new TextDecoder().decode(rawData);
+            } else if (rawData !== null && rawData !== undefined) {
+                loadedContent = String(rawData);
+            }
         } catch (e) {
-            console.error("Failed to load file content:", e);
-            fileNode.content = "URL=https://www.google.com/webhp?igu=1";
+            console.error("[Browser] Failed to load file content:", e);
+            loadedContent = "";
         }
     }
 
@@ -68,7 +79,7 @@ export default async function BrowserApp(root, options = {}) {
         return urlStr;
     };
 
-    let rawContent = getDecodedContent(fileNode?.content) || url || "https://www.google.com/webhp?igu=1";
+    let rawContent = getDecodedContent(loadedContent) || url || "https://www.google.com/webhp?igu=1";
     let currentUrl = rawContent;
 
     // .url ショートカットファイル形式（[InternetShortcut] URL=...）の高度なパース対応
@@ -84,7 +95,9 @@ export default async function BrowserApp(root, options = {}) {
     // YouTubeのURL形式をembed用に変換
     currentUrl = convertYouTubeUrl(currentUrl);
 
-    let baseTitle = filePath?.split("/").pop()?.trim() || "Browser";
+    let baseTitle = (!isAppLaunch && filePath)
+        ? (filePath.split("/").pop()?.trim() || "Browser")
+        : "Browser";
 
     // コンテンツエリアのオーバーフロー制御
     const contentEl = win?.querySelector(".content");
@@ -246,7 +259,7 @@ export default async function BrowserApp(root, options = {}) {
                 items: [
                     {
                         label: "Save Shortcut",
-                        action: () => {
+                        action: async () => {
                             const desktop = resolveFS("C:/Desktop");
                             if (!desktop) {
                                 window.nexser?.windowAPI.alertWindow("Desktop が見つかりません", { title: "システム", parentWin: win });
@@ -256,12 +269,24 @@ export default async function BrowserApp(root, options = {}) {
                             let idx = 1;
                             while (desktop[finalName]) finalName = `Shortcut (${idx++}).url`;
 
-                            desktop[finalName] = {
-                                type: "file",
-                                content: `[InternetShortcut]\nURL=${addressInput.value}`
-                            };
-                            window.dispatchEvent(new Event("fs-updated"));
-                            window.nexser?.windowAPI.alertWindow("デスクトップにショートカットを保存しました", { title: "システム", parentWin: win });
+                            const shortcutContent = `[InternetShortcut]\nURL=${addressInput.value}`;
+                            try {
+                                if (syscall?.writeFile) {
+                                    await syscall.writeFile(`C:/Desktop/${finalName}`, shortcutContent);
+                                } else {
+                                    desktop[finalName] = {
+                                        type: "file",
+                                        content: shortcutContent,
+                                        size: shortcutContent.length,
+                                        lastModified: Date.now()
+                                    };
+                                    window.dispatchEvent(new Event("fs-updated"));
+                                }
+                                window.nexser?.windowAPI.alertWindow("デスクトップにショートカットを保存しました", { title: "システム", parentWin: win });
+                            } catch (err) {
+                                console.error("[Browser] Failed to save shortcut:", err);
+                                window.nexser?.windowAPI.alertWindow(`ショートカットの保存に失敗しました: ${err.message}`, { title: "システム", parentWin: win });
+                            }
                         }
                     }
                 ]

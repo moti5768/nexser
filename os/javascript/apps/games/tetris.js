@@ -457,11 +457,23 @@ export default function TetrisApp(content, options) {
 
     // --- イベントバインディング ---
 
+    // 長押し用インターバルの一括管理
+    const activeHoldIntervals = new Set();
+    function clearAllHoldIntervals() {
+        activeHoldIntervals.forEach(id => clearInterval(id));
+        activeHoldIntervals.clear();
+    }
+
     // 画面切り替え機能
     function showMenu1() {
         menu1.style.display = "flex";
         menu2.style.display = "none";
-        tetris_loop = true; // メニュー画面に戻ったら一時停止
+        tetris_loop = true; // メニュー画面に戻ったらゲームループ・長押しを完全停止
+        if (game.timerID) {
+            clearTimeout(game.timerID);
+            game.timerID = null;
+        }
+        clearAllHoldIntervals();
         stopText.textContent = "";
     }
 
@@ -488,25 +500,40 @@ export default function TetrisApp(content, options) {
     // メニューへ戻る・ポーズボタン
     content.querySelector("#btn-pause").onclick = () => {
         tetris_loop = !tetris_loop;
+        if (tetris_loop) clearAllHoldIntervals();
         stopText.textContent = tetris_loop ? "停止中" : "";
         content.focus();
     };
     content.querySelector("#btn-menu").onclick = showMenu1;
 
-    // タッチ/マウス押しっぱなし対応ハンドラー
+    // タッチ/マウス押しっぱなし対応ハンドラー（多重発火・解放漏れ防止）
     function addContinuousHandler(btn, action, intervalTime) {
         if (!btn) return;
-        let intervalId;
+        let intervalId = null;
+
+        const stopAction = () => {
+            if (intervalId !== null) {
+                clearInterval(intervalId);
+                activeHoldIntervals.delete(intervalId);
+                intervalId = null;
+            }
+        };
+
         const startAction = (e) => {
             if (e.type === "touchstart") e.preventDefault();
+            stopAction();
             if (!tetris_loop) {
                 action();
                 intervalId = setInterval(() => {
-                    if (!tetris_loop) action();
+                    if (tetris_loop) {
+                        stopAction();
+                        return;
+                    }
+                    action();
                 }, intervalTime);
+                activeHoldIntervals.add(intervalId);
             }
         };
-        const stopAction = () => clearInterval(intervalId);
 
         btn.addEventListener("mousedown", startAction);
         btn.addEventListener("mouseup", stopAction);
@@ -515,6 +542,9 @@ export default function TetrisApp(content, options) {
         btn.addEventListener("touchend", stopAction);
         btn.addEventListener("touchcancel", stopAction);
     }
+
+    window.addEventListener("mouseup", clearAllHoldIntervals);
+    window.addEventListener("blur", clearAllHoldIntervals);
 
     // 各ボタンのアクション紐付け
     addContinuousHandler(content.querySelector("#btn-left"), () => game.moveLeft(), 150);
@@ -542,13 +572,16 @@ export default function TetrisApp(content, options) {
 
     return {
         dispose: () => {
-            // 1. ループタイマーを完全に停止してゾンビ処理を防止
+            // 1. ループタイマーおよび長押しインターバルをすべて停止
             tetris_loop = true;
             if (game.timerID) {
                 clearTimeout(game.timerID);
                 game.timerID = null;
             }
+            clearAllHoldIntervals();
             // 2. イベントリスナーの解除
+            window.removeEventListener("mouseup", clearAllHoldIntervals);
+            window.removeEventListener("blur", clearAllHoldIntervals);
             content.removeEventListener("keydown", handleKeyDown);
         }
     };

@@ -161,7 +161,7 @@ const commands = {
 
     md: {
         desc: 'Creates a directory (Alias for mkdir)',
-        run(args) { commands.mkdir.run(args); }
+        run(args) { return commands.mkdir.run(args); }
     },
 
     rd: {
@@ -272,7 +272,7 @@ const commands = {
 
     echo: {
         desc: 'Displays messages or writes to a file (e.g. echo text > file.txt)',
-        run(args) {
+        async run(args) {
             if (args.length === 0) return print("ECHO is on.");
 
             const redirIdx = args.indexOf(">");
@@ -295,14 +295,23 @@ const commands = {
                 if (!parent || parent.type === "file") return print("The system cannot find the path specified.");
 
                 if (!parent[name]) {
-                    parent[name] = { type: "file", content: text, size: text.length };
+                    parent[name] = { type: "file", content: text, size: text.length, lastModified: Date.now() };
                 } else if (parent[name].type === "file") {
-                    const base = parent[name].content === "__EXTERNAL_DATA__" ? "" : (parent[name].content || "");
-                    parent[name].content = isAppend ? (base + "\n" + text) : text;
-                    parent[name].size = parent[name].content.length;
+                    let base = "";
+                    if (isAppend) {
+                        const raw = await readFileContent(fullPath);
+                        base = typeof raw === "string" ? raw : "";
+                    }
+                    const nextContent = isAppend ? (base ? `${base}\n${text}` : text) : text;
+                    parent[name].content = nextContent;
+                    parent[name].size = nextContent.length;
+                    parent[name].lastModified = Date.now();
                 } else {
                     return print("Access is denied.");
                 }
+
+                const { forceSave } = await import('./fs.js');
+                await forceSave();
                 window.dispatchEvent(new Event("fs-updated"));
             } else {
                 print(args.join(" "));
@@ -374,7 +383,7 @@ const commands = {
 
     touch: {
         desc: 'Create an empty file',
-        run(args) {
+        async run(args) {
             if (!args[0]) return print("Usage: touch <file>");
             const fullPath = normalizePath(args[0]);
             const parts = fullPath.replace(/^C:\//, "").split("/");
@@ -383,7 +392,9 @@ const commands = {
             const parent = parentPath === "" ? resolveFS("") : resolveFS(parentPath);
             if (!parent || parent.type === "file") return print("Invalid parent path");
             if (parent[name]) return print("Already exists");
-            parent[name] = { type: "file", content: "" };
+            parent[name] = { type: "file", content: "", size: 0, lastModified: Date.now() };
+            const { forceSave } = await import('./fs.js');
+            await forceSave();
             print(`File created: ${name}`);
             window.dispatchEvent(new Event("fs-updated"));
         }
@@ -391,7 +402,7 @@ const commands = {
 
     mkdir: {
         desc: 'Create a new directory',
-        run(args) {
+        async run(args) {
             if (!args[0]) return print("Usage: mkdir <folder>");
             const fullPath = normalizePath(args[0]);
             const parts = fullPath.replace(/^C:\//, "").split("/");
@@ -400,7 +411,9 @@ const commands = {
             const parent = parentPath === "" ? resolveFS("") : resolveFS(parentPath);
             if (!parent || parent.type === "file") return print("Invalid parent path");
             if (parent[name]) return print("Already exists");
-            parent[name] = { type: "folder" };
+            parent[name] = { type: "folder", lastModified: Date.now() };
+            const { forceSave } = await import('./fs.js');
+            await forceSave();
             print(`Directory created: ${name}`);
             window.dispatchEvent(new Event("fs-updated"));
         }
@@ -574,7 +587,7 @@ const commands = {
 
     truncate: {
         desc: 'Clear file content',
-        run(args) {
+        async run(args) {
             if (!args[0]) return print("Usage: truncate <file>");
             const targetPath = normalizePath(args[0]);
             const fsSearchPath = targetPath.replace(/^C:\//, "");
@@ -583,6 +596,9 @@ const commands = {
             if (node.type !== "file") return print("Not a file");
             node.content = "";
             node.size = 0;
+            node.lastModified = Date.now();
+            const { forceSave } = await import('./fs.js');
+            await forceSave();
             print(`File ${args[0]} cleared.`);
             window.dispatchEvent(new Event("fs-updated"));
         }
@@ -1184,13 +1200,16 @@ const commands = {
                     const input = lineDiv.querySelector('.edit-cmd');
                     input.focus();
 
-                    input.onkeydown = e => {
+                    input.onkeydown = async e => {
                         if (e.key === 'Enter') {
                             const line = input.value;
                             screen.removeChild(lineDiv);
 
                             if (line === ":wq") {
                                 node.content = editorBuffer.join("\n");
+                                node.lastModified = Date.now();
+                                const { forceSave } = await import('./fs.js');
+                                await forceSave();
                                 print("Saved.");
                                 window.dispatchEvent(new Event("fs-updated"));
                                 resolve();

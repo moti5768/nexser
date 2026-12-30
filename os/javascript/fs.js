@@ -47,6 +47,11 @@ let fsReadOnlyMode = false;
 
 export function setFSReadOnly(flag) {
     fsReadOnlyMode = Boolean(flag);
+    if (fsReadOnlyMode) {
+        stopFSWatchdog();
+    } else if (isFSReady) {
+        startFSWatchdog();
+    }
 }
 
 export function isFSReadOnly() {
@@ -907,6 +912,9 @@ export async function initFS(progressCallback = () => { }) {
                 await forceSave();
             }
             isFSReady = true; // ★ マウント完了後に監視を有効化
+            if (!fsReadOnlyMode && !window.nexser?.isLoggingOff) {
+                startFSWatchdog();
+            }
             progressCallback("ファイルシステムの読み込みが完了しました。");
         }
     })();
@@ -1084,32 +1092,15 @@ export async function unmarkDefaultDeleted(path) {
 
 let watchdogInterval = null;
 
-if (typeof window !== "undefined") {
-    window.addEventListener("beforeunload", () => {
-        if (watchdogInterval) {
-            clearInterval(watchdogInterval);
-            watchdogInterval = null;
-        }
+export function stopFSWatchdog() {
+    if (watchdogInterval !== null) {
+        clearInterval(watchdogInterval);
+        watchdogInterval = null;
+    }
+}
 
-        if (saveTimer) {
-            clearTimeout(saveTimer);
-            saveTimer = null;
-        }
-        if (!fsReadOnlyMode && (isSaving || dirtyNodePaths.size > 0 || deletedNodePaths.size > 0 || dirtyMetaOnlyPaths.size > 0)) {
-            try {
-                localStorage.setItem("OS_EMERGENCY_BACKUP", "dirty");
-            } catch (e) { }
-            forceSave().catch(e => console.error("[FS] Unload save failed:", e));
-        }
-    });
-
-    document.addEventListener("visibilitychange", () => {
-        if (document.visibilityState === "hidden") {
-            if (!fsReadOnlyMode && (saveTimer || dirtyNodePaths.size > 0 || deletedNodePaths.size > 0 || dirtyMetaOnlyPaths.size > 0)) {
-                forceSave().catch(e => console.error("[FS] Background save failed:", e));
-            }
-        }
-    });
+export function startFSWatchdog() {
+    if (typeof window === "undefined" || watchdogInterval !== null || fsReadOnlyMode) return;
 
     watchdogInterval = setInterval(async () => {
         // ★ FSのマウント完了前・ログオフ中・読み取り専用ロックダウン中は監視を発火させない
@@ -1137,13 +1128,39 @@ if (typeof window !== "undefined") {
             }
         }
     }, 3000);
+}
+
+if (typeof window !== "undefined") {
+    window.addEventListener("beforeunload", () => {
+        stopFSWatchdog();
+
+        if (saveTimer) {
+            clearTimeout(saveTimer);
+            saveTimer = null;
+        }
+        if (!fsReadOnlyMode && (isSaving || dirtyNodePaths.size > 0 || deletedNodePaths.size > 0 || dirtyMetaOnlyPaths.size > 0)) {
+            try {
+                localStorage.setItem("OS_EMERGENCY_BACKUP", "dirty");
+            } catch (e) { }
+            forceSave().catch(e => console.error("[FS] Unload save failed:", e));
+        }
+    });
+
+    document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "hidden") {
+            if (!fsReadOnlyMode && (saveTimer || dirtyNodePaths.size > 0 || deletedNodePaths.size > 0 || dirtyMetaOnlyPaths.size > 0)) {
+                forceSave().catch(e => console.error("[FS] Background save failed:", e));
+            }
+        }
+    });
+
+    window.addEventListener("nexser-logoff", () => {
+        stopFSWatchdog();
+    });
 
     window.addEventListener("nexser-bsod", () => {
         fsReadOnlyMode = true;
-        if (watchdogInterval) {
-            clearInterval(watchdogInterval);
-            watchdogInterval = null;
-        }
+        stopFSWatchdog();
         if (saveTimer) {
             clearTimeout(saveTimer);
             saveTimer = null;

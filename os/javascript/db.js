@@ -60,9 +60,20 @@ export function openDB() {
             // メインスレッドでのみリロード確認ダイアログを表示
             if (typeof window !== "undefined" && !window._dbBlockedAlertShown) {
                 window._dbBlockedAlertShown = true;
-                if (confirm("システムの新しいバージョンを適用するために、ページをリロードする必要があります。\n今すぐリロードしますか？")) {
-                    location.reload();
-                    return;
+                const msg = "システムの新しいバージョンを適用するために、ページをリロードする必要があります。\n今すぐリロードしますか？";
+                const osRoot = document.getElementById("os-root");
+                const canUseOsModal = Boolean(
+                    osRoot &&
+                    osRoot.style.display !== "none" &&
+                    typeof window.nexser?.windowAPI?.confirmWindow === "function"
+                );
+
+                if (canUseOsModal) {
+                    window.nexser.windowAPI.confirmWindow(msg, (confirmed) => {
+                        if (confirmed) location.reload();
+                    }, { title: "システム更新", overlay: true });
+                } else {
+                    console.warn("[DB]", msg);
                 }
             }
             dbPromise = null;

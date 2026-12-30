@@ -1,6 +1,6 @@
 // Terminal.js
 import { logOff, resetUI } from "../kernel.js";
-import { resolveFS, normalizePath } from "../fs-utils.js";
+import { resolveFS, normalizePath, readFileContent, resolveLinkTarget } from "../fs-utils.js";
 
 export default function TerminalApp(content) {
     content.classList.add("terminal-window");
@@ -37,6 +37,8 @@ export default function TerminalApp(content) {
     let hIndex = 0;
     const createdFiles = [];
     const MAX_LINES = 500;
+    let isDisposed = false;
+    const activeCleanups = new Set();
 
     screen.style.overflowY = "auto";
 
@@ -211,12 +213,20 @@ export default function TerminalApp(content) {
 
                 // 2. 移動アニメーション
                 await new Promise((resolve) => {
+                    const stopTimer = () => {
+                        clearInterval(timer);
+                        activeCleanups.delete(stopTimer);
+                        resolve();
+                    };
                     const timer = setInterval(() => {
+                        if (isDisposed) {
+                            stopTimer();
+                            return;
+                        }
                         const elapsed = Date.now() - startTime;
 
                         if (elapsed > duration) {
-                            clearInterval(timer);
-                            resolve();
+                            stopTimer();
                             return;
                         }
 
@@ -228,26 +238,30 @@ export default function TerminalApp(content) {
                         line.textContent = padding + frames[frameIndex];
                         screen.scrollTop = screen.scrollHeight;
                     }, interval);
+                    activeCleanups.add(stopTimer);
                 });
+                if (isDisposed) return;
 
                 // 3. タイピングアニメーション（位置固定版）
                 const finalPadding = " ".repeat(maxSpaces);
                 const fixedSpacing = " "; // PC本体と文字の間のスペースを常に1つ入れる
 
                 for (let i = 0; i <= targetText.length; i++) {
+                    if (isDisposed) return;
                     const currentText = targetText.substring(0, i);
 
                     // fixedSpacing を使うことで、0文字目からPCの位置が固定される
                     line.textContent = finalPadding + "\\_" + fixedSpacing + currentText;
 
                     await new Promise(r => setTimeout(r, 250));
+                    if (isDisposed) return;
                     screen.scrollTop = screen.scrollHeight;
                 }
 
                 // 4. "run" 引数があった場合にコマンド実行
-                if (hasRun && targetText.trim()) {
+                if (hasRun && targetText.trim() && !isDisposed) {
                     await new Promise(r => setTimeout(r, 500));
-                    await exec(targetText.trim());
+                    if (!isDisposed) await exec(targetText.trim());
                 }
             }
         },
@@ -296,11 +310,16 @@ export default function TerminalApp(content) {
         },
 
         cat: {
-            desc: "Show file content", run(args) {
+            desc: "Show file content",
+            async run(args) {
+                if (!args[0]) return print("Usage: cat <file>");
+                const fullPath = normalizePath(args[0], cwd);
                 const node = getNodeByPath(args[0]);
                 if (!node) return print("File not found");
                 if (node.type !== "file") return print("Not a file");
-                print(node.content);
+                const raw = await readFileContent(fullPath, cwd);
+                if (isDisposed) return;
+                print(typeof raw === "string" ? raw : "[Binary Data]");
             }
         },
 
@@ -379,33 +398,37 @@ export default function TerminalApp(content) {
             async run(args) {
                 if (!args[0]) return print("Usage: open <path>");
 
-                let path = normalizePath(args[0], cwd);
-                let node = resolveFS(path.replace(/^C:\//, ""));
-                if (!node) return print(`File/app not found: ${args[0]}`);
+                const normalized = normalizePath(args[0], cwd);
+                const rawNode = resolveFS(normalized);
+                if (!rawNode) return print(`File/app not found: ${args[0]}`);
 
-                // リンク解決
-                if (node.type === "link") {
-                    path = node.target;
-                    node = resolveFS(node.target);
-                    if (!node) return print(`Target not found: ${args[0]}`);
-                }
+                // リンクを循環参照ガード付きで解決
+                const resolved = resolveLinkTarget(rawNode, normalized);
+                const node = resolved.node;
+                const path = resolved.path;
+                if (!node) return print(`Target not found: ${args[0]}`);
 
                 switch (node.type) {
-                    case "app":
-                        {
-                            try {
-                                const appModule = await import(node.entry);
-                                appModule.default?.();
-                                print(`App launched: ${args[0]}`);
-                            } catch (err) {
-                                print(`Failed to launch app: ${err.message}`, "#f00");
-                            }
+                    case "app": {
+                        try {
+                            await window.nexser?.kernelAPI?.launch(path, {
+                                path,
+                                uniqueKey: path,
+                                parentCwd: cwd
+                            });
+                            print(`App launched: ${args[0]}`);
+                        } catch (err) {
+                            print(`Failed to launch app: ${err.message}`, "#f00");
                         }
                         break;
+                    }
 
-                    case "file":
-                        print(node.content);
+                    case "file": {
+                        const raw = await readFileContent(path, cwd);
+                        if (isDisposed) return;
+                        print(typeof raw === "string" ? raw : "[Binary Data]");
                         break;
+                    }
 
                     case "folder":
                         window.nexser?.kernelAPI.launch("C:/Programs/Applications/Explorer.app", { path, parentCwd: cwd });
@@ -702,6 +725,12 @@ export default function TerminalApp(content) {
                         }
                         activeKeys[e.key.toLowerCase()] = e.type === "keydown";
                     };
+                    const cleanupScriptKeys = () => {
+                        window.removeEventListener("keydown", keyHandler);
+                        window.removeEventListener("keyup", keyHandler);
+                        activeCleanups.delete(cleanupScriptKeys);
+                    };
+                    activeCleanups.add(cleanupScriptKeys);
                     window.addEventListener("keydown", keyHandler, { passive: false });
                     window.addEventListener("keyup", keyHandler);
 
@@ -722,6 +751,7 @@ export default function TerminalApp(content) {
                             return rows;
                         },
                         isKeyDown: (key) => !!activeKeys[key.toLowerCase()],
+                        isDisposed: () => isDisposed,
                         args: args.slice(1)
                     };
 
@@ -734,12 +764,11 @@ export default function TerminalApp(content) {
                         await func(...Object.values(api));
 
                     } catch (err) {
-                        print(`JS Error: ${err.message}`, "#f00");
+                        if (!isDisposed) print(`JS Error: ${err.message}`, "#f00");
                     } finally {
                         // 実行終了後にキー監視を解除し、入力を復元
-                        window.removeEventListener("keydown", keyHandler);
-                        window.removeEventListener("keyup", keyHandler);
-                        input.focus();
+                        cleanupScriptKeys();
+                        if (!isDisposed) input.focus();
                     }
                     return; // JSモード終了
                 }
@@ -951,9 +980,15 @@ export default function TerminalApp(content) {
                     if (k === "q" || e.key === "Escape") { gameOver = true; e.stopPropagation(); }
                 };
 
+                const stopGame = () => {
+                    gameOver = true;
+                    window.removeEventListener("keydown", keyHandler);
+                    activeCleanups.delete(stopGame);
+                };
+                activeCleanups.add(stopGame);
                 window.addEventListener("keydown", keyHandler);
 
-                while (!gameOver) {
+                while (!gameOver && !isDisposed) {
                     // 障害物の生成と落下
                     if (Math.random() < 0.4) {
                         obstacles.push({ x: Math.floor(Math.random() * width), y: 0 });
@@ -997,9 +1032,11 @@ export default function TerminalApp(content) {
                     await new Promise(r => setTimeout(r, 100)); // 描画速度
                 }
 
-                window.removeEventListener("keydown", keyHandler);
-                print(`\nGAME OVER! Final Score: ${score}`, "#f00", null, "16px", { bold: true });
-                input.focus();
+                stopGame();
+                if (!isDisposed) {
+                    print(`\nGAME OVER! Final Score: ${score}`, "#f00", null, "16px", { bold: true });
+                    input.focus();
+                }
             }
         }
 
@@ -1091,4 +1128,18 @@ export default function TerminalApp(content) {
     input.focus();
     content.addEventListener("click", e => { if (e.target.tagName !== "INPUT") input.focus(); });
 
+    return {
+        dispose: () => {
+            if (isDisposed) return;
+            isDisposed = true;
+            activeCleanups.forEach(fn => {
+                try { fn(); } catch (_) { }
+            });
+            activeCleanups.clear();
+            if (editorResolve) {
+                editorResolve();
+                editorResolve = null;
+            }
+        }
+    };
 }

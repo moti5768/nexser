@@ -393,16 +393,19 @@ export default async function TextEditor(root, options = {}) {
     win?.addEventListener("keydown", handleKeyDown);
 
     const closeBtn = win?.querySelector(".close-btn");
-    function closeWindow() { closeBtn?.click(); }
+    function closeWindow() {
+        if (!win) return;
+        if (typeof window.nexser?.windowAPI?.destroyWindow === "function") {
+            window.nexser.windowAPI.destroyWindow(win);
+        } else {
+            closeBtn?.click();
+        }
+    }
 
     function requestClose() {
         if (!dirty) {
             closeWindow();
             return;
-        }
-        // 編集中ダイアログ用に modal-dialog を付与
-        if (win && !win.classList.contains("modal-dialog")) {
-            win.classList.add("modal-dialog");
         }
         showConfirm(root, "編集中の内容があります。\n保存しますか？",
             async () => {
@@ -489,20 +492,28 @@ export default async function TextEditor(root, options = {}) {
 
         setTimeout(() => input.focus(), 10);
 
-        // 親ウィンドウ監視
-        let observer = new MutationObserver(() => {
-            if (!document.body.contains(win)) {
-                closeSearch();
-            }
-        });
-        observer.observe(document.body, { childList: true, subtree: true });
+        // 親ウィンドウ破棄イベント監視（document.body の MutationObserver を撤廃）
+        let unsubParentDestroyed = null;
+        if (typeof window.nexser?.windowAPI?.on === "function") {
+            unsubParentDestroyed = window.nexser.windowAPI.on("windowDestroyed", (detail) => {
+                if (detail?.element === win || !win.isConnected) {
+                    closeSearch();
+                }
+            });
+        }
 
         function closeSearch() {
-            if (observer) {
-                observer.disconnect();
-                observer = null;
+            if (unsubParentDestroyed) {
+                unsubParentDestroyed();
+                unsubParentDestroyed = null;
             }
-            if (searchWin && searchWin.parentNode) searchWin.remove();
+            if (searchWin && searchWin.isConnected) {
+                if (typeof window.nexser?.windowAPI?.destroyWindow === "function") {
+                    window.nexser.windowAPI.destroyWindow(searchWin);
+                } else {
+                    searchWin.remove();
+                }
+            }
             if (activeSearchWin === searchWin) activeSearchWin = null;
             if (closeActiveSearch === closeSearch) closeActiveSearch = null;
         }
@@ -577,42 +588,60 @@ export function showColorPicker(title, initialColor = "#ffffff", onSelect, paren
         return activeColorPicker.querySelector(".content");
     }
 
+    let win = null;
+    let unsubParentDestroyed = null;
+
+    function closePicker() {
+        if (unsubParentDestroyed) {
+            unsubParentDestroyed();
+            unsubParentDestroyed = null;
+        }
+        const target = win || activeColorPicker;
+        if (activeColorPicker === target) {
+            activeColorPicker = null;
+        }
+        if (target && target.isConnected) {
+            if (typeof window.nexser?.windowAPI?.destroyWindow === "function") {
+                window.nexser.windowAPI.destroyWindow(target);
+            } else {
+                target.remove();
+            }
+        }
+    }
+
     const content = window.nexser?.windowAPI.showModalWindow(title || "Color Picker", "色を選択してください", {
         parentWin: null,
         width: 320,
         height: 200,
         silent: true,
-        buttons: []
+        disableMinimize: true,
+        disableMaximize: true,
+        buttons: [],
+        onClose: closePicker
     });
 
-    const win = content.parentElement;
+    win = content.parentElement;
     win.classList.add("modal-dialog", "color-picker");
     win.style.position = "absolute";
-    win.style.zIndex = 10000;
 
     const opts = centerWindowOptions(320, 200, parentWin instanceof HTMLElement ? parentWin : null);
+    win.style.transform = "none";
     win.style.left = opts.left;
     win.style.top = opts.top;
 
-    // min/maxボタン操作不可
-    const minBtn = win.querySelector(".min-btn");
-    const maxBtn = win.querySelector(".max-btn");
-    if (minBtn) minBtn.classList.add("pointer_none");
-    if (maxBtn) maxBtn.classList.add("pointer_none");
-
-    // コンテンツ
+    // コンテンツ（プリセット色エリアとOK/キャンセルボタン領域を明確に分離）
     content.innerHTML = `
         <div style="padding:12px;text-align:center;">
             <input type="color" value="${initialColor}" style="width:80px;height:50px;margin-bottom:12px;">
             <div style="margin-bottom:12px;" class="color-buttons"></div>
-            <div style="margin-top:8px;"></div>
+            <div style="margin-top:8px;" class="color-actions"></div>
         </div>
     `;
 
     const colorInput = content.querySelector("input[type=color]");
     colorInput.className = "button";
     const buttonContainer = content.querySelector(".color-buttons");
-    const actionContainer = content.querySelector("div div");
+    const actionContainer = content.querySelector(".color-actions");
 
     // プリセット色ボタン
     const presetColors = ["#ff0000", "#00ff00", "#0000ff", "#ffff00", "#ff00ff", "#00ffff", "#ffffff", "#000000"];
@@ -643,24 +672,16 @@ export function showColorPicker(title, initialColor = "#ffffff", onSelect, paren
     cancelBtn.addEventListener("click", closePicker);
     actionContainer.appendChild(cancelBtn);
 
-    document.body.appendChild(win);
     activeColorPicker = win;
     window.nexser?.windowAPI.bringToFront(win);
 
-    // 親ウィンドウが消えたらカラーピッカーも閉じる
-    let observer = null;
-    if (parentWin instanceof HTMLElement) {
-        observer = new MutationObserver(() => {
-            if (!document.body.contains(parentWin)) closePicker();
+    // 親ウィンドウが閉じられたらカラーピッカーも確実に閉じる（windowDestroyedイベント購読）
+    if (parentWin instanceof HTMLElement && typeof window.nexser?.windowAPI?.on === "function") {
+        unsubParentDestroyed = window.nexser.windowAPI.on("windowDestroyed", (detail) => {
+            if (detail?.element === parentWin || !parentWin.isConnected) {
+                closePicker();
+            }
         });
-        observer.observe(document.body, { childList: true, subtree: true });
-    }
-
-    function closePicker() {
-        if (!activeColorPicker) return;
-        activeColorPicker.remove();
-        activeColorPicker = null;
-        if (observer) observer.disconnect();
     }
 
     return content;

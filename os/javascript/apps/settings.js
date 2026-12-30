@@ -38,6 +38,25 @@ async function getStorageInfo() {
 }
 
 
+const settingCache = new Map();
+const inflightSettingLoads = new Map();
+let isSelfSettingDispatch = false;
+
+function cloneCachedValue(val) {
+    if (val === null || val === undefined || typeof val !== "object") return val;
+    return structuredClone(val);
+}
+
+export function invalidateSettingCache(key = null) {
+    if (key === null || key === undefined) {
+        settingCache.clear();
+        inflightSettingLoads.clear();
+    } else {
+        settingCache.delete(key);
+        inflightSettingLoads.delete(key);
+    }
+}
+
 export async function saveSetting(key, value) {
     if (window.nexser?.kernelAPI?.getSystemState?.()?.isSystemDead) {
         return false;
@@ -52,14 +71,24 @@ export async function saveSetting(key, value) {
             return false;
         }
 
+        const cloned = structuredClone(value);
         const tx = db.transaction(STORE, "readwrite");
-        tx.objectStore(STORE).put(structuredClone(value), key);
+        tx.objectStore(STORE).put(cloned, key);
         await new Promise((resolve, reject) => {
             tx.oncomplete = () => resolve();
             tx.onerror = () => reject(tx.error);
             tx.onabort = () => reject(tx.error);
         });
-        window.dispatchEvent(new CustomEvent("setting-changed", { detail: { key } }));
+
+        settingCache.set(key, cloned === undefined ? null : cloned);
+        inflightSettingLoads.delete(key);
+
+        isSelfSettingDispatch = true;
+        try {
+            window.dispatchEvent(new CustomEvent("setting-changed", { detail: { key } }));
+        } finally {
+            isSelfSettingDispatch = false;
+        }
         return true;
     } catch (e) {
         console.error("saveSetting failed:", e);
@@ -68,17 +97,33 @@ export async function saveSetting(key, value) {
 }
 
 export async function loadSetting(key) {
-    try {
-        const db = await getDB();
-        const tx = db.transaction(STORE, "readonly");
-        const req = tx.objectStore(STORE).get(key);
-        return await new Promise(resolve => {
-            req.onsuccess = () => resolve(req.result ?? null);
-            req.onerror = () => resolve(null);
-        });
-    } catch {
-        return null;
+    if (settingCache.has(key)) {
+        return cloneCachedValue(settingCache.get(key));
     }
+    if (inflightSettingLoads.has(key)) {
+        return cloneCachedValue(await inflightSettingLoads.get(key));
+    }
+
+    const loadPromise = (async () => {
+        try {
+            const db = await getDB();
+            const tx = db.transaction(STORE, "readonly");
+            const req = tx.objectStore(STORE).get(key);
+            const result = await new Promise(resolve => {
+                req.onsuccess = () => resolve(req.result ?? null);
+                req.onerror = () => resolve(null);
+            });
+            settingCache.set(key, result);
+            return result;
+        } catch {
+            return null;
+        } finally {
+            inflightSettingLoads.delete(key);
+        }
+    })();
+
+    inflightSettingLoads.set(key, loadPromise);
+    return cloneCachedValue(await loadPromise);
 }
 
 /* =========================
@@ -326,9 +371,17 @@ async function handlePreviewSetting(key, fn) {
 
 window.addEventListener("setting-changed", async (e) => {
     const key = e.detail?.key;
+    // RegistryEditor など外部からの直接DB書き換え時はキャッシュを無効化してから再読込
+    if (!isSelfSettingDispatch) {
+        invalidateSettingCache(key ?? null);
+    }
     if (key && settingChangeHandlers[key]) {
         await settingChangeHandlers[key]();
     }
+});
+
+window.addEventListener("nexser-logoff", () => {
+    invalidateSettingCache(null);
 });
 
 /* =========================
@@ -1390,7 +1443,12 @@ export default async function SettingsApp(content) {
                     const db = await getDB();
                     const tx = db.transaction(STORE, "readwrite");
                     tx.objectStore(STORE).clear();
-                    await tx.done;
+                    await new Promise((resolve, reject) => {
+                        tx.oncomplete = () => resolve();
+                        tx.onerror = () => reject(tx.error);
+                        tx.onabort = () => reject(tx.error);
+                    });
+                    invalidateSettingCache(null);
 
                     // --- 変数とDBのリセット ---
                     themeColor = DEFAULT_COLOR;

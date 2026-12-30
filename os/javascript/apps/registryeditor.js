@@ -7,6 +7,8 @@ import { resolveFS } from "../fs-utils.js";
 import { getFileContent } from "../fs-db.js";
 
 let worker = null;
+let activeEditorCount = 0;
+
 function getWorker() {
     // ⭐ ワーカーのキャッシュを防ぐために一意のクエリを付与
     if (!worker) {
@@ -15,6 +17,19 @@ function getWorker() {
         worker = new Worker(workerUrl, { type: 'module' });
     }
     return worker;
+}
+
+function terminateWorkerIfUnused(force = false) {
+    if (worker && (force || activeEditorCount <= 0)) {
+        try { worker.terminate(); } catch (_) { }
+        worker = null;
+    }
+}
+
+if (typeof window !== "undefined" && !window._registryWorkerLifecycleInstalled) {
+    window._registryWorkerLifecycleInstalled = true;
+    window.addEventListener("nexser-logoff", () => terminateWorkerIfUnused(true));
+    window.addEventListener("nexser-bsod", () => terminateWorkerIfUnused(true));
 }
 
 // 安全なHTMLエスケープ
@@ -56,19 +71,24 @@ function getRegIcon(typeStr) {
 }
 
 export default function RegistryEditor(root) {
+    activeEditorCount++;
+
     const STORE_NAMES = ["settings", "files", "kv", "recent", "window-size"];
     let currentStore = STORE_NAMES[0];
     let currentPath = [];
     let dbPromise = null;
     let isProcessing = false;
+    let isDisposed = false;
     let searchTerm = "";
     const MAX_VISIBLE_ITEMS = 500;
 
     let currentRequestId = 0;
-    let treeRequestId = 0
+    let treeRequestId = 0;
 
     const win = root.closest(".window");
     let editingKey = null;
+    const activeWorkerCleanups = new Set();
+    const createdBlobUrls = new Set();
 
     function isProtected(store, key, val = null) {
         if (store !== "kv") return false;
@@ -92,21 +112,28 @@ export default function RegistryEditor(root) {
         }
     }
 
-    // Worker への汎用リクエスト送信ヘルパー
+    // Worker への汎用リクエスト送信ヘルパー（両リスナー確実解除・破棄時自動クリーンアップ対応）
     function sendWorkerRequest(payload) {
+        if (isDisposed) return Promise.reject(new Error("RegistryEditor is disposed"));
         const workerInstance = getWorker();
         const reqId = ++currentRequestId;
         return new Promise((resolve, reject) => {
+            const cleanup = () => {
+                workerInstance.removeEventListener("message", handleMessage);
+                workerInstance.removeEventListener("error", handleError);
+                activeWorkerCleanups.delete(cleanup);
+            };
             const handleMessage = (e) => {
                 if (e.data.action === payload.action && e.data.requestId === reqId) {
-                    workerInstance.removeEventListener("message", handleMessage);
+                    cleanup();
                     resolve(e.data);
                 }
             };
             const handleError = (err) => {
-                workerInstance.removeEventListener("error", handleError);
+                cleanup();
                 reject(err);
             };
+            activeWorkerCleanups.add(cleanup);
             workerInstance.addEventListener("message", handleMessage);
             workerInstance.addEventListener("error", handleError);
             workerInstance.postMessage({ ...payload, requestId: reqId });
@@ -1192,18 +1219,51 @@ export default function RegistryEditor(root) {
     buildTree();
     refresh();
 
+    function showBlobPreviewModal(blob, title) {
+        const isImage = typeof blob.type === "string" && blob.type.startsWith("image/");
+        let url = null;
+        let bodyHtml = "";
+
+        if (isImage) {
+            url = URL.createObjectURL(blob);
+            createdBlobUrls.add(url);
+            bodyHtml = `<div style="text-align:center;"><img src="${url}" style="max-width:100%; max-height:250px; object-fit:contain;"/><p style="margin-top:8px;">種類: ${escapeHTML(blob.type)} / サイズ: ${blob.size.toLocaleString()} バイト</p></div>`;
+        } else {
+            bodyHtml = `<div style="padding:4px;">バイナリデータ<br>種類: ${escapeHTML(blob.type || "application/octet-stream")}<br>サイズ: ${blob.size.toLocaleString()} バイト</div>`;
+        }
+
+        const revoke = () => {
+            if (url) {
+                try { URL.revokeObjectURL(url); } catch (_) { }
+                createdBlobUrls.delete(url);
+                url = null;
+            }
+        };
+
+        window.nexser?.windowAPI.alertWindow(bodyHtml, {
+            title,
+            parentWin: win,
+            isHtml: true,
+            buttons: [{ label: "OK", onClick: revoke }],
+            onClose: revoke
+        });
+    }
+
     async function openRegistryItem(key, val) {
+        if (isDisposed) return;
         if (!val) return enterEditMode(key, "data");
 
         if (val instanceof Blob) {
-            const url = URL.createObjectURL(val);
-            window.nexser?.windowAPI.alertWindow(`<div style="text-align:center;"><img src="${url}" style="max-width:100%; max-height:250px; object-fit:contain;"/><p style="margin-top:8px;">サイズ: ${val.size} バイト</p></div>`, { title: `プレビュー: ${key}`, parentWin: win });
+            showBlobPreviewModal(val, `プレビュー: ${key}`);
             return;
         }
 
         if (typeof val === "object" && val !== null && !val.type) {
-            const jsonStr = JSON.stringify(val, null, 2);
-            window.nexser?.windowAPI.alertWindow(`<pre style="max-height:300px; overflow:auto; font-family:monospace; margin:0; background:#fff; padding:4px;">${jsonStr}</pre>`, { title: `JSONビュー: ${key}`, parentWin: win });
+            const jsonStr = escapeHTML(JSON.stringify(val, null, 2));
+            window.nexser?.windowAPI.alertWindow(
+                `<pre style="max-height:300px; overflow:auto; font-family:monospace; margin:0; background:#fff; padding:4px; white-space:pre-wrap;">${jsonStr}</pre>`,
+                { title: `JSONビュー: ${key}`, parentWin: win, isHtml: true }
+            );
             return;
         }
 
@@ -1214,9 +1274,13 @@ export default function RegistryEditor(root) {
 
         switch (val.type) {
             case "app": {
+                const rawAppPath = [...currentPath, key].join("/");
+                const targetAppPath = rawAppPath.startsWith("C:") ? rawAppPath : `C:/${rawAppPath}`;
                 try {
-                    const appModule = await import(val.entry);
-                    appModule.default?.();
+                    await window.nexser?.kernelAPI?.launch(targetAppPath, {
+                        path: targetAppPath,
+                        uniqueKey: targetAppPath
+                    });
                 } catch (err) {
                     window.nexser?.windowAPI.errorWindow(`Failed to launch app: ${err.message}`, { parentWin: win });
                 }
@@ -1230,10 +1294,10 @@ export default function RegistryEditor(root) {
                         const fullPath = rawFullPath.startsWith("C:") ? rawFullPath : `C:/${rawFullPath}`;
                         // getFileContent を使用して分割チャンク（__IS_CHUNKED__）も自動結合して取得
                         const fileData = await getFileContent(fullPath);
+                        if (isDisposed) return;
 
                         if (fileData instanceof Blob) {
-                            const url = URL.createObjectURL(fileData);
-                            window.nexser?.windowAPI.alertWindow(`<div style="text-align:center;"><img src="${url}" style="max-width:100%; max-height:250px; object-fit:contain;"/><p style="margin-top:8px;">サイズ: ${fileData.size} バイト</p></div>`, { title: `ファイル: ${key}`, parentWin: win });
+                            showBlobPreviewModal(fileData, `ファイル: ${key}`);
                             return;
                         } else if (typeof fileData === "string") {
                             contentToShow = fileData;
@@ -1260,4 +1324,26 @@ export default function RegistryEditor(root) {
             }
         }
     }
+
+    return {
+        dispose: () => {
+            if (isDisposed) return;
+            isDisposed = true;
+
+            clearTimeout(searchTimeout);
+            activeWorkerCleanups.forEach(fn => {
+                try { fn(); } catch (_) { }
+            });
+            activeWorkerCleanups.clear();
+
+            createdBlobUrls.forEach(url => {
+                try { URL.revokeObjectURL(url); } catch (_) { }
+            });
+            createdBlobUrls.clear();
+
+            rowMap.clear();
+            activeEditorCount = Math.max(0, activeEditorCount - 1);
+            terminateWorkerIfUnused(false);
+        }
+    };
 }

@@ -45,9 +45,16 @@ export default async function SystemProperties(content) {
 
         const tab = tabs.find(t => t.id === id);
         if (tab && typeof tab.render === "function") {
+            const targetTabId = id;
             try {
                 // 2. 各タブのレンダリング関数からクリーンアップ関数を受け取る
-                activeCleanup = await tab.render(bodyEl);
+                const cleanup = await tab.render(bodyEl);
+                // await 中に別タブへ切り替わっていた・またはウィンドウが閉じていた場合は即座に破棄
+                if (currentTabId !== targetTabId || !bodyEl.isConnected) {
+                    if (typeof cleanup === "function") cleanup();
+                    return;
+                }
+                activeCleanup = cleanup;
             } catch (e) {
                 console.error("Render failed:", e);
             }
@@ -152,23 +159,32 @@ export default async function SystemProperties(content) {
         root.append(storageField, resourceField);
 
         async function updateStats() {
-            if (currentTabId !== "performance") return;
+            if (!root.isConnected || currentTabId !== "performance") return;
 
-            let usage = 0, quota = 0;
+            let usage = 0, quota = 1;
             if (navigator.storage && navigator.storage.estimate) {
-                const estimate = await navigator.storage.estimate();
-                usage = estimate.usage || 0;
-                quota = estimate.quota || 1;
+                try {
+                    const estimate = await navigator.storage.estimate();
+                    usage = estimate.usage || 0;
+                    quota = estimate.quota || 1;
+                } catch (e) {
+                    console.warn("[SystemProperties] Storage estimate failed:", e);
+                }
             }
+
+            // 非同期取得中にタブ切替・ウィンドウ終了していた場合はDOM更新を中断
+            if (!root.isConnected || currentTabId !== "performance") return;
 
             const usedMB = (usage / (1024 * 1024)).toFixed(2);
             const totalMB = (quota / (1024 * 1024)).toFixed(0);
-            const percent = (usage / quota * 100).toFixed(1);
+            const percent = Math.min(100, Math.max(0, (usage / quota) * 100)).toFixed(1);
 
             storageInfo.textContent = `Used: ${usedMB} MB / Total: ${totalMB} MB (${percent}%)`;
             bar.style.width = `${percent}%`;
 
-            const load = window.cpuLoad !== undefined ? window.cpuLoad : 0;
+            const sysState = window.nexser?.kernelAPI?.getSystemState?.();
+            const rawLoad = typeof sysState?.cpuLoad === "number" ? sysState.cpuLoad : 0;
+            const load = Math.min(100, Math.max(0, rawLoad));
             cpuInfo.textContent = `CPU Load (Event Loop Lag): ${load.toFixed(1)}%`;
 
             if (performance.memory) {

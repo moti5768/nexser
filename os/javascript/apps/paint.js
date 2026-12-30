@@ -243,13 +243,44 @@ export default async function Paint(root, options = {}) {
         }
 
         if (tool === "text") {
-            const text = prompt("描画するテキストを入力してください:");
-            if (text) {
-                saveUndoState();
-                ctx.fillStyle = currentColor;
-                ctx.font = `${brushSize * 5}px sans-serif`;
-                ctx.fillText(text, pos.x, pos.y);
-                dirty = true; updateTitle();
+            const modalContent = window.nexser?.windowAPI?.showModalWindow(
+                "テキストの挿入",
+                "描画するテキストを入力してください:",
+                {
+                    parentWin: win,
+                    silent: true,
+                    buttons: [
+                        {
+                            label: "OK",
+                            onClick: () => {
+                                const text = modalContent?.querySelector(".modal-prompt-input")?.value;
+                                if (text && !isDisposed) {
+                                    saveUndoState();
+                                    ctx.fillStyle = currentColor;
+                                    ctx.font = `${brushSize * 5}px sans-serif`;
+                                    ctx.fillText(text, pos.x, pos.y);
+                                    dirty = true;
+                                    updateTitle();
+                                }
+                            }
+                        },
+                        { label: "キャンセル", onClick: null }
+                    ]
+                }
+            );
+            if (modalContent) {
+                const promptInput = document.createElement("input");
+                promptInput.className = "modal-prompt-input";
+                promptInput.type = "text";
+                promptInput.style.cssText = "width:100%; margin-top:10px; padding:4px; box-sizing:border-box;";
+                modalContent.insertBefore(promptInput, modalContent.querySelector(".button-container") || modalContent.lastElementChild);
+                promptInput.addEventListener("keydown", (ev) => {
+                    if (ev.key === "Enter") {
+                        ev.preventDefault();
+                        modalContent.querySelector(".button-container button")?.click();
+                    }
+                });
+                setTimeout(() => promptInput.focus(), 10);
             }
             return;
         }

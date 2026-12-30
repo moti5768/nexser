@@ -95,6 +95,9 @@ export default function TaskManager(content) {
                 if (!activeKeys.has(key)) {
                     tr.remove();
                     rowMap.delete(key);
+                    if (selectedKey === key) {
+                        selectedKey = null;
+                    }
                 }
             }
 
@@ -165,7 +168,10 @@ export default function TaskManager(content) {
                 killProcess(selectedKey);
                 selectedKey = null;
             } else {
-                nexser.windowAPI.alertWindow("終了するプロセスを選択してください。", { title: "taskmanager" });
+                window.nexser?.windowAPI?.alertWindow("終了するプロセスを選択してください。", {
+                    title: "taskmanager",
+                    parentWin: content.closest(".window")
+                });
             }
         };
 
@@ -173,7 +179,7 @@ export default function TaskManager(content) {
         // 定期ポーリングによるバックアップ更新
         timer = setInterval(refresh, 1000);
 
-        // ウィンドウAPIのイベントを購読して即時反映（タイムラグを解消）[cite: 1, 3]
+        // ウィンドウAPI・プロセス更新イベントを購読して即時反映
         const unsubs = [];
         if (window.nexser?.windowAPI && typeof window.nexser.windowAPI.on === "function") {
             const api = window.nexser.windowAPI;
@@ -181,6 +187,9 @@ export default function TaskManager(content) {
             unsubs.push(api.on("windowDestroyed", () => refresh()));
             unsubs.push(api.on("windowActivated", () => refresh()));
         }
+        const handleProcessUpdated = () => refresh();
+        window.addEventListener("process-updated", handleProcessUpdated);
+        unsubs.push(() => window.removeEventListener("process-updated", handleProcessUpdated));
 
         function stopTimer() {
             if (timer) {
@@ -223,11 +232,23 @@ export default function TaskManager(content) {
                 stopTimer();
                 return;
             }
-            const list = getProcessList();
-            const totalCpu = list.reduce((acc, p) => acc + (p.cpu || 0), 0);
-            const totalMem = list.reduce((acc, p) => Math.max(acc, p.memory || 0), 0);
-            perfCpuVal.textContent = `${totalCpu}%`;
-            perfMemVal.textContent = `${totalMem} MB`;
+            const sysState = window.nexser?.kernelAPI?.getSystemState?.();
+            let systemCpu = typeof sysState?.cpuLoad === "number" ? sysState.cpuLoad : null;
+            let systemMem = typeof sysState?.memoryMB === "number" ? sysState.memoryMB : null;
+
+            if (systemCpu === null || systemMem === null) {
+                const list = getProcessList();
+                if (systemCpu === null) {
+                    systemCpu = list.reduce((acc, p) => Math.max(acc, p.cpu || 0), 0);
+                }
+                if (systemMem === null) {
+                    systemMem = list.reduce((acc, p) => Math.max(acc, p.memory || 0), 0);
+                }
+            }
+
+            const clampedCpu = Math.min(100, Math.max(0, Math.round(systemCpu)));
+            perfCpuVal.textContent = `${clampedCpu}%`;
+            perfMemVal.textContent = `${systemMem} MB`;
         }
 
         updatePerf();
@@ -246,24 +267,24 @@ export default function TaskManager(content) {
     }
 
     // =================== 堅牢なクリーンアップ & 監視機構 ===================
-    let observer = null;
+    let unsubWindowDestroyed = null;
     const win = content.closest(".window");
 
     const cleanup = () => {
-        bodyEl._cleanup?.();
-        if (observer) {
-            observer.disconnect();
-            observer = null;
+        if (unsubWindowDestroyed) {
+            unsubWindowDestroyed();
+            unsubWindowDestroyed = null;
         }
+        bodyEl._cleanup?.();
+        bodyEl._cleanup = null;
     };
 
-    if (win) {
-        observer = new MutationObserver(() => {
-            if (!document.body.contains(win)) {
+    if (win && typeof window.nexser?.windowAPI?.on === "function") {
+        unsubWindowDestroyed = window.nexser.windowAPI.on("windowDestroyed", (detail) => {
+            if (detail?.element === win || !win.isConnected) {
                 cleanup();
             }
         });
-        observer.observe(document.body, { childList: true });
     }
 
     content._cleanup = cleanup;

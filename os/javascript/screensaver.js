@@ -560,11 +560,18 @@ function renderScreensaver(container, type, isFullscreen) {
                 planeY = oldPlaneX * Math.sin(angle) + planeY * Math.cos(angle);
             }
 
-            // レイキャスティングによる3D壁面描画（全体の事前ベタ塗りを廃止し、ストライプごとに天井・壁・床を一体で描画）
+            // レイキャスティングによる3D壁面描画（天井・床を一括2回描画し、ループ内は壁のみ描画）
             const w = canvas.width;
             const h = canvas.height;
+            const halfH = h / 2;
             const stripeWidth = isFullscreen ? 2 : 4;
 
+            ctx.fillStyle = currentMazeCeilingColor;
+            ctx.fillRect(0, 0, w, halfH);
+            ctx.fillStyle = currentMazeFloorColor;
+            ctx.fillRect(0, halfH, w, h - halfH);
+
+            ctx.fillStyle = currentMazeWallColor;
             for (let x = 0; x < w; x += stripeWidth) {
                 const cameraX = 2 * x / w - 1;
                 const rayDirX = dirX + planeX * cameraX;
@@ -574,8 +581,8 @@ function renderScreensaver(container, type, isFullscreen) {
                 let mapY = Math.floor(posY);
 
                 let sideDistX, sideDistY;
-                const deltaDistX = Math.abs(1 / rayDirX);
-                const deltaDistY = Math.abs(1 / rayDirY);
+                const deltaDistX = rayDirX === 0 ? 1e30 : Math.abs(1 / rayDirX);
+                const deltaDistY = rayDirY === 0 ? 1e30 : Math.abs(1 / rayDirY);
                 let perpWallDist;
 
                 let stepX, stepY;
@@ -596,7 +603,9 @@ function renderScreensaver(container, type, isFullscreen) {
                     sideDistY = (mapY + 1.0 - posY) * deltaDistY;
                 }
 
-                while (hit === 0) {
+                let steps = 0;
+                while (hit === 0 && steps < 64) {
+                    steps++;
                     if (sideDistX < sideDistY) {
                         sideDistX += deltaDistX;
                         mapX += stepX;
@@ -606,27 +615,23 @@ function renderScreensaver(container, type, isFullscreen) {
                         mapY += stepY;
                         side = 1;
                     }
-                    if (map[mapY] && map[mapY][mapX] > 0) hit = 1;
+                    if (!map[mapY] || map[mapY][mapX] === undefined || map[mapY][mapX] > 0) {
+                        hit = 1;
+                    }
                 }
 
-                if (side === 0) perpWallDist = (mapX - posX + (1 - stepX) / 2) / rayDirX;
-                else perpWallDist = (mapY - posY + (1 - stepY) / 2) / rayDirY;
+                if (side === 0) {
+                    perpWallDist = sideDistX - deltaDistX;
+                } else {
+                    perpWallDist = sideDistY - deltaDistY;
+                }
 
-                const lineHeight = Math.floor(h / perpWallDist);
-                let drawStart = Math.max(0, -lineHeight / 2 + h / 2);
-                let drawEnd = Math.min(h - 1, lineHeight / 2 + h / 2);
+                const safeDist = Math.max(0.05, perpWallDist);
+                const lineHeight = Math.floor(h / safeDist);
+                const drawStart = Math.max(0, -lineHeight / 2 + halfH);
+                const drawEnd = Math.min(h, lineHeight / 2 + halfH);
 
-                // 1. 天井の描画
-                ctx.fillStyle = currentMazeCeilingColor;
-                ctx.fillRect(x, 0, stripeWidth, drawStart);
-
-                // 2. 壁の描画
-                ctx.fillStyle = currentMazeWallColor;
                 ctx.fillRect(x, drawStart, stripeWidth, drawEnd - drawStart);
-
-                // 3. 床の描画
-                ctx.fillStyle = currentMazeFloorColor;
-                ctx.fillRect(x, drawEnd, stripeWidth, h - drawEnd);
             }
 
             animationFrameId = requestAnimationFrame(animateMaze);

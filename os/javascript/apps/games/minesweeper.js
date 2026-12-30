@@ -524,11 +524,8 @@ export default function MinesweeperApp(content, options) {
 
     return {
         dispose: () => {
-            // タイマーを完全に停止してゾンビ処理を防止[cite: 1]
-            if (timerID) {
-                clearTimeout(timerID);
-                timerID = null;
-            }
+            // setInterval で生成したタイマーを stopTimer() (clearInterval) で確実に停止
+            stopTimer();
         }
     };
 }

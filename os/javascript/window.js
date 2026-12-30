@@ -464,6 +464,7 @@ ${!options.hideStatus ? `
         if (!isTemporary) {
             installWindowContextMenu(w);
         }
+        requestAnimationFrame(updateAllTaskbarButtonModes);
         return btn;
     };
 
@@ -562,6 +563,7 @@ ${!options.hideStatus ? `
             if (taskbarBtn.isConnected) taskbarBtn.remove();
             const idx = taskbarButtons.indexOf(taskbarBtn);
             if (idx !== -1) taskbarButtons.splice(idx, 1); // ゾンビボタンを完全に排除
+            requestAnimationFrame(updateAllTaskbarButtonModes);
         }
         w._taskbarBtn = null;
 
@@ -1684,7 +1686,14 @@ export function showModalWindow(title, message, options = {}) {
             win._taskbarBtn = null;
         }
         if (win._abortController) win._abortController.abort();
-        if (win._observer) win._observer.disconnect();
+        if (win._observer) {
+            win._observer.disconnect();
+            win._observer = null;
+        }
+        if (typeof win._unsubParentDestroy === "function") {
+            win._unsubParentDestroy();
+            win._unsubParentDestroy = null;
+        }
         win.remove();
         if (overlay) overlay.remove();
         scheduleRefreshTopWindow();
@@ -1692,15 +1701,13 @@ export function showModalWindow(title, message, options = {}) {
     };
     win._closeDialog = closeDialog;
 
-    // 親ウィンドウがDOMから削除されたら、モーダルも道連れで消す
+    // 親ウィンドウ破棄イベントを購読してモーダルを道連れで閉じる（document.body監視を撤廃）
     if (parentWin) {
-        const observer = new MutationObserver(() => {
-            if (!document.body.contains(parentWin)) {
+        win._unsubParentDestroy = on("windowDestroyed", (detail) => {
+            if (detail?.element === parentWin || !parentWin.isConnected) {
                 closeDialog();
             }
         });
-        observer.observe(document.body, { childList: true, subtree: true });
-        win._observer = observer;
     }
 
     // --- 7. UI構築 (アイコン・テキスト・ボタン) ---
@@ -1948,13 +1955,12 @@ export function progressWindow(title, itemName, options = {}) {
 }
 
 export function updateAllTaskbarButtonModes() {
-    taskbarButtons.forEach(btn => {
-        if (btn.clientWidth < 35) {
-            btn.classList.add("icon-only");
-        } else {
-            btn.classList.remove("icon-only");
-        }
-    });
+    if (taskbarButtons.length === 0) return;
+    // 読み取り（clientWidth）と書き込み（classList）を分離してレイアウトスラッシングを防止
+    const widths = taskbarButtons.map(btn => btn.clientWidth);
+    for (let i = 0; i < taskbarButtons.length; i++) {
+        taskbarButtons[i].classList.toggle("icon-only", widths[i] < 35);
+    }
 }
 
 /* ===== refreshTopWindow 更新 (修正版) ===== */
@@ -2022,12 +2028,11 @@ export function refreshTopWindow(forcedTopWindow = null) {
         }
     });
 
-    // タスクバーボタンの選択状態を同期
+    // タスクバーボタンの選択状態を同期（ボタン幅の再計測はリサイズ・ボタン増減時のみ実行）
     taskbarButtons.forEach(btn => {
         const isSelected = Boolean(topWindow && btn._window === topWindow);
         btn.classList.toggle("selected", isSelected);
     });
-    updateAllTaskbarButtonModes();
 }
 
 /* =========================
@@ -2386,6 +2391,7 @@ export function detachWindowResources(win) {
         if (idx !== -1) taskbarButtons.splice(idx, 1);
     }
     win._taskbarBtn = null;
+    requestAnimationFrame(updateAllTaskbarButtonModes);
 
     scheduleRefreshTopWindow();
 }

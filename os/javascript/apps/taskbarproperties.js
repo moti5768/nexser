@@ -227,17 +227,26 @@ export default async function TaskbarProperties(content) {
             </div>
         `;
 
-        root.querySelector("#tp-sm-clear").onclick = async () => {
-            try {
-                if (confirm("Are you sure you want to clear the list of recently used documents?")) {
-                    const { clearRecent } = await import("../recent.js");
-                    await clearRecent();
-                    window.dispatchEvent(new Event("recent-updated"));
-                    window.nexser?.windowAPI?.alertWindow("Documents menu cleared.", { title: "taskbarproperties" });
-                }
-            } catch (e) {
-                console.warn("履歴のクリアに失敗しました", e);
-            }
+        root.querySelector("#tp-sm-clear").onclick = () => {
+            const parentWin = content.closest(".window");
+            window.nexser?.windowAPI?.confirmWindow(
+                "Are you sure you want to clear the list of recently used documents?",
+                async (result) => {
+                    if (!result) return;
+                    try {
+                        const { clearRecent } = await import("../recent.js");
+                        await clearRecent();
+                        window.dispatchEvent(new Event("recent-updated"));
+                        window.nexser?.windowAPI?.alertWindow("Documents menu cleared.", {
+                            title: "taskbarproperties",
+                            parentWin
+                        });
+                    } catch (e) {
+                        console.warn("履歴のクリアに失敗しました", e);
+                    }
+                },
+                { title: "taskbarproperties", parentWin }
+            );
         };
 
         root.querySelector("#tp-sm-advanced").onclick = async () => {
@@ -380,24 +389,33 @@ export default async function TaskbarProperties(content) {
     }
 
     const winEl = content.closest(".window");
-    if (winEl) {
-        const observer = new MutationObserver((mutations) => {
-            if (!document.body.contains(winEl)) {
-                observer.disconnect();
-                if (!isSaved) {
-                    handleCancel();
-                }
+    let unsubWindowDestroyed = null;
+
+    const cleanupAndRestoreIfNeeded = () => {
+        if (unsubWindowDestroyed) {
+            unsubWindowDestroyed();
+            unsubWindowDestroyed = null;
+        }
+        window.removeEventListener("taskbar-style-changed", handleTaskbarStyleChanged);
+        if (activeCleanup) {
+            activeCleanup();
+            activeCleanup = null;
+        }
+        if (!isSaved) {
+            isSaved = true;
+            handleCancel();
+        }
+    };
+
+    if (winEl && typeof window.nexser?.windowAPI?.on === "function") {
+        unsubWindowDestroyed = window.nexser.windowAPI.on("windowDestroyed", (detail) => {
+            if (detail?.element === winEl || !winEl.isConnected) {
+                cleanupAndRestoreIfNeeded();
             }
         });
-        observer.observe(document.body, { childList: true, subtree: true });
     }
+
     return {
-        dispose: () => {
-            window.removeEventListener("taskbar-style-changed", handleTaskbarStyleChanged);
-            if (activeCleanup) {
-                activeCleanup();
-                activeCleanup = null;
-            }
-        }
+        dispose: cleanupAndRestoreIfNeeded
     };
 }

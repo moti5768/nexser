@@ -206,27 +206,27 @@ export default function ImageViewer(root, options = {}) {
 
 
     /* =========================
-        保存処理 (syscall経由・Blob直接保存対応)
-     ========================== */
+          保存処理 (syscall経由・Blob直接保存対応)
+       ========================== */
     async function save() {
         if (!syscall?.writeFile) {
             showWarning(root, "システムコール (syscall.writeFile) が利用できません");
-            return;
+            return false;
         }
 
         const targetDir = resolveFS("C:/Programs/Picture");
         if (!targetDir) {
             showWarning(root, "C:/Programs/Picture が見つかりません");
-            return;
+            return false;
         }
 
         const treatAsNew = !filePath || filePath.toLowerCase().endsWith("imageviewer.app");
 
         /* 上書き保存 */
         if (!treatAsNew) {
-            if (!dirty) return;
+            if (!dirty) return true;
             const dataToSave = draftImage || loadedContent;
-            if (!dataToSave) return;
+            if (!dataToSave) return false;
 
             try {
                 await syscall.writeFile(filePath, dataToSave);
@@ -236,18 +236,19 @@ export default function ImageViewer(root, options = {}) {
 
                 refresh();
                 updateTitle();
+                return true;
             } catch (err) {
                 console.error("[ImageViewer] Save failed:", err);
                 showWarning(root, `保存に失敗しました: ${err.message}`);
+                return false;
             }
-            return;
         }
 
         /* 新規保存 */
         const dataToSave = draftImage || loadedContent;
         if (!dataToSave) {
             showWarning(root, "保存する画像データがありません");
-            return;
+            return false;
         }
 
         let finalName = baseTitle;
@@ -298,12 +299,12 @@ export default function ImageViewer(root, options = {}) {
         }
 
         const name = await askFileName(finalName);
-        if (!name) return;
+        if (!name || !name.trim()) return false;
         finalName = name.trim();
 
         if (targetDir[finalName]) {
             showWarning(root, "同名のファイルが存在します");
-            return;
+            return false;
         }
 
         const newFilePath = `C:/Programs/Picture/${finalName}`;
@@ -321,9 +322,11 @@ export default function ImageViewer(root, options = {}) {
 
             refresh();
             updateTitle();
+            return true;
         } catch (err) {
             console.error("[ImageViewer] Save as new failed:", err);
             showWarning(root, `保存に失敗しました: ${err.message}`);
+            return false;
         }
     }
 
@@ -351,12 +354,17 @@ export default function ImageViewer(root, options = {}) {
     }
 
     /* =========================
-       未保存クローズ確認
-    ========================== */
+         未保存クローズ確認
+      ========================== */
     const closeBtn = win?.querySelector(".close-btn");
 
     function closeWindow() {
-        closeBtn?.click();
+        if (!win) return;
+        if (typeof window.nexser?.windowAPI?.destroyWindow === "function") {
+            window.nexser.windowAPI.destroyWindow(win);
+        } else {
+            closeBtn?.click();
+        }
     }
 
     function requestClose() {
@@ -365,16 +373,12 @@ export default function ImageViewer(root, options = {}) {
             return;
         }
 
-        if (win && !win.classList.contains("modal-dialog")) {
-            win.classList.add("modal-dialog");
-        }
-
         showConfirm(
             root,
             "変更された画像が保存されていません。\n保存しますか？",
             async () => {
-                await save();
-                closeWindow();
+                const saved = await save();
+                if (saved) closeWindow();
             },
             () => {
                 dirty = false;
@@ -395,7 +399,7 @@ export default function ImageViewer(root, options = {}) {
         true
     );
 
-    // グローバルリスナーを関数として定義しておき、後で解除できるようにする
+    // ウィンドウ内スコープに限定して他アプリへの Ctrl+S / Alt+F4 誤爆を防止
     function handleKeyDown(e) {
         if (e.ctrlKey && e.key.toLowerCase() === "s") {
             e.preventDefault();
@@ -406,7 +410,7 @@ export default function ImageViewer(root, options = {}) {
             requestClose();
         }
     }
-    window.addEventListener("keydown", handleKeyDown);
+    win?.addEventListener("keydown", handleKeyDown);
 
     /* =========================
         初期化 (syscall.readFile経由)
@@ -433,8 +437,8 @@ export default function ImageViewer(root, options = {}) {
         dispose: () => {
             isDisposed = true;
 
-            // 1. グローバルリスナーの削除（メモリリーク・ゾンビ化防止）
-            window.removeEventListener("keydown", handleKeyDown);
+            // 1. ウィンドウリスナーの削除
+            win?.removeEventListener("keydown", handleKeyDown);
 
             // 2. 表示中のBlob URLがあれば解放
             if (img.src && img.src.startsWith("blob:")) {

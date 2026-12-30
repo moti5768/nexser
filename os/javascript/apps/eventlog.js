@@ -3,6 +3,15 @@ import { dbGet, dbSet } from "../fs-db.js";
 
 const LOG_STORAGE_KEY = "nexser_system_logs_v1";
 
+function escapeHTML(str) {
+    return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+}
+
 export default async function EventLogApp(content) {
     content.innerHTML = `
         <div class="win95-tab-container" style="height:100%; display:flex; flex-direction:column;">
@@ -49,14 +58,14 @@ export default async function EventLogApp(content) {
 
     let isAutoRefreshEnabled = true;
 
-    const logListener = async (e) => {
+    const logListener = (e) => {
         const detail = e.detail || {};
         const category = detail.category || "Application"; // シェルアプリは原則 Application
         const level = detail.level || "Information";
         const source = detail.source || "Unknown";
-        const eventId = detail.eventId || 1000;
-        const taskCategory = detail.taskCategory || "App Lifecycle";
-        const description = detail.description || "";
+        const eventId = detail.eventId ?? 1000;
+        const taskCategory = detail.taskCategory || detail.category || "App Lifecycle";
+        const description = String(detail.description ?? "");
 
         // 明示的に shell フラグと状態を安全に評価
         const isShell = Boolean(detail.isShell || detail.state === "shell");
@@ -66,8 +75,8 @@ export default async function EventLogApp(content) {
 
         allLogs[category].unshift({
             level,
-            time: new Date().toLocaleTimeString(),
-            timestamp: Date.now(),
+            time: detail.time || new Date().toLocaleTimeString(),
+            timestamp: detail.timestamp || Date.now(),
             source,
             eventId,
             category: taskCategory,
@@ -76,11 +85,9 @@ export default async function EventLogApp(content) {
             description
         });
 
-        if (allLogs[category].length > 500) allLogs[category].pop();
+        if (allLogs[category].length > 500) allLogs[category].length = 500;
 
-        // 確実にストレージへ書き込みが完了してから次へ進む
-        await saveLogs();
-
+        // DB への永続化は kernel.js の直列化キューが一元管理するため、ここでは画面表示のみ即時同期する
         const activeTabBtn = tabsEl.querySelector(".win95-tab.active");
         if (activeTabBtn && activeTabBtn.dataset.id.toLowerCase() === category.toLowerCase() && isAutoRefreshEnabled) {
             refreshCurrentView();
@@ -221,32 +228,35 @@ export default async function EventLogApp(content) {
             const processStateText = log.state || (log.isShell ? "shell" : "normal");
 
             const detailHtml = `
-    <div style="padding: 12px; font-size: 11px; font-family: 'MS Sans Serif', Tahoma, sans-serif; display: flex; flex-direction: column; gap: 8px; height: 100%;">
+    <div style="padding: 12px; font-size: 11px; font-family: 'MS Sans Serif', Tahoma, sans-serif; display: flex; flex-direction: column; gap: 8px; height: 100%; box-sizing: border-box;">
         <div style="display: grid; grid-template-columns: 100px 1fr; gap: 4px; background: #C0C0C0; padding: 6px; border: 1px solid #808080;">
-            <strong>ログの種類:</strong> <span>${log.level}</span>
-            <strong>日時:</strong> <span>${log.time}</span>
-            <strong>ソース:</strong> <span>${log.source}</span>
-            <strong>イベント ID:</strong> <span style="font-family:monospace;">${log.eventId}</span>
-            <strong>カテゴリ:</strong> <span>${log.category}</span>
-            <strong>プロセス状態:</strong> <span style="font-weight:bold; color:${processStateText === 'shell' ? '#000080' : '#000'};">${processStateText}</span>
+            <strong>ログの種類:</strong> <span>${escapeHTML(log.level)}</span>
+            <strong>日時:</strong> <span>${escapeHTML(log.time)}</span>
+            <strong>ソース:</strong> <span>${escapeHTML(log.source)}</span>
+            <strong>イベント ID:</strong> <span style="font-family:monospace;">${escapeHTML(log.eventId)}</span>
+            <strong>カテゴリ:</strong> <span>${escapeHTML(log.category)}</span>
+            <strong>プロセス状態:</strong> <span style="font-weight:bold; color:${processStateText === 'shell' ? '#000080' : '#000'};">${escapeHTML(processStateText)}</span>
         </div>
         <div style="font-weight: bold; margin-top: 4px;">説明:</div>
-        <div style="flex: 1; background: #FFF; border: 1px solid #808080; padding: 6px; font-family: monospace; white-space: pre-wrap; overflow: auto; min-height: 80px;">
-            ${log.description}
-        </div>
+        <div class="eventlog-detail-desc" style="flex: 1; background: #FFF; border: 1px solid #808080; padding: 6px; font-family: monospace; white-space: pre-wrap; word-break: break-word; overflow: auto; min-height: 80px;"></div>
     </div>
 `;
 
             if (winAPI && typeof winAPI.createWindow === "function") {
                 const modalContent = winAPI.createWindow(modalTitle, {
-                    width: 450,
-                    height: 300,
+                    width: "450px",
+                    height: "300px",
                     taskbar: false,
                     skipSave: true
                 });
                 modalContent.innerHTML = detailHtml;
-            } else {
-                alert(`[${log.level}] ${log.source} (ID: ${log.eventId})\n\n${log.description}`);
+                const descEl = modalContent.querySelector(".eventlog-detail-desc");
+                if (descEl) descEl.textContent = String(log.description ?? "");
+            } else if (winAPI && typeof winAPI.alertWindow === "function") {
+                winAPI.alertWindow(`[${log.level}] ${log.source} (ID: ${log.eventId})\n\n${log.description}`, {
+                    title: modalTitle,
+                    parentWin: win
+                });
             }
         }
 
@@ -280,19 +290,24 @@ export default async function EventLogApp(content) {
                 if (log.level === "Warning") levelIcon = "⚠️";
                 if (log.level === "Error") levelIcon = "❌";
 
-                const shortDesc = log.description.length > 50 ? log.description.substring(0, 50) + "..." : log.description;
+                const rawDesc = String(log.description ?? "");
+                const shortDesc = rawDesc.length > 50 ? rawDesc.substring(0, 50) + "..." : rawDesc;
+                const safeSource = escapeHTML(log.source);
+                const safeCategory = escapeHTML(log.category);
+                const safeDesc = escapeHTML(rawDesc);
+                const safeShortDesc = escapeHTML(shortDesc);
 
                 const shellBadge = log.isShell || log.state === "shell"
                     ? `<span style="background:#000080; color:#fff; font-size:9px; padding:1px 3px; margin-left:4px; border-radius:2px;">Shell</span>`
                     : "";
 
                 tr.innerHTML = `
-    <td style="padding:2px 6px; border-right:1px solid #E0E0E0;">${levelIcon} ${log.level}</td>
-    <td style="padding:2px 6px; border-right:1px solid #E0E0E0; white-space:nowrap;">${log.time}</td>
-    <td style="padding:2px 6px; border-right:1px solid #E0E0E0; overflow:hidden; text-overflow:ellipsis;" title="${log.source}">${log.source}${shellBadge}</td>
-    <td style="padding:2px 6px; border-right:1px solid #E0E0E0; font-family:monospace;">${log.eventId}</td>
-    <td style="padding:2px 6px; border-right:1px solid #E0E0E0; overflow:hidden; text-overflow:ellipsis;" title="${log.category}">${log.category}</td>
-    <td style="padding:2px 6px; overflow:hidden; text-overflow:ellipsis;" title="${log.description}">${shortDesc}</td>
+    <td style="padding:2px 6px; border-right:1px solid #E0E0E0;">${levelIcon} ${escapeHTML(log.level)}</td>
+    <td style="padding:2px 6px; border-right:1px solid #E0E0E0; white-space:nowrap;">${escapeHTML(log.time)}</td>
+    <td style="padding:2px 6px; border-right:1px solid #E0E0E0; overflow:hidden; text-overflow:ellipsis;" title="${safeSource}">${safeSource}${shellBadge}</td>
+    <td style="padding:2px 6px; border-right:1px solid #E0E0E0; font-family:monospace;">${escapeHTML(log.eventId)}</td>
+    <td style="padding:2px 6px; border-right:1px solid #E0E0E0; overflow:hidden; text-overflow:ellipsis;" title="${safeCategory}">${safeCategory}</td>
+    <td style="padding:2px 6px; overflow:hidden; text-overflow:ellipsis;" title="${safeDesc}">${safeShortDesc}</td>
 `;
 
                 tr.onclick = () => {

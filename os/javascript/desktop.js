@@ -945,14 +945,20 @@ export function buildDesktop() {
             const textPlain = e.dataTransfer.getData("text/plain");
             const urlToSave = uriList || textPlain;
 
-            if (!hasFiles && urlToSave && createUrlShortcutNode(urlToSave, folderNode)) {
-                await forceSave();
-                window.dispatchEvent(new Event("fs-updated"));
-                buildDesktop();
-                return;
+            if (!hasFiles && urlToSave) {
+                if (!assertWritableFS()) return;
+                if (createUrlShortcutNode(urlToSave, folderNode)) {
+                    await forceSave();
+                    window.dispatchEvent(new Event("fs-updated"));
+                    buildDesktop();
+                    return;
+                }
             }
 
             if (initialEntries.length === 0) return;
+
+            // プログレスウィンドウ生成・半透明化の前に必ず書き込み権限を検証する
+            if (!assertWritableFS()) return;
 
             let totalFiles = 0;
             const countEntries = async (entry) => {
@@ -975,7 +981,7 @@ export function buildDesktop() {
                 else await countEntries(ent);
             }
 
-            const pg = window.nexser?.windowAPI.progressWindow("コピー中...", "コピーの準備をしています...", {
+            const pg = window.nexser?.windowAPI?.progressWindow("コピー中...", "コピーの準備をしています...", {
                 width: 380,
                 height: 250,
                 autoClose: true
@@ -985,7 +991,7 @@ export function buildDesktop() {
             let processedCount = 0;
 
             const addFileToNode = async (file, targetNode) => {
-                pg.update(processedCount, totalFiles, `${file.name} をコピーしています...`);
+                pg?.update(processedCount, totalFiles, `${file.name} をコピーしています...`);
                 const targetName = getUniqueName(targetNode, file.name);
 
                 try {
@@ -1015,7 +1021,7 @@ export function buildDesktop() {
                     const newDirNode = targetNode[dirName];
 
                     processedCount++;
-                    pg.update(processedCount, totalFiles, `${dirName} を作成しています...`);
+                    pg?.update(processedCount, totalFiles, `${dirName} を作成しています...`);
 
                     const reader = entry.createReader();
                     const getEntries = () => new Promise(res => reader.readEntries(res));
@@ -1030,8 +1036,6 @@ export function buildDesktop() {
                     } while (batch && batch.length > 0);
                 }
             };
-
-            if (!assertWritableFS()) return;
 
             setBulkUpdating(true);
             try {
