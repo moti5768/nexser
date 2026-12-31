@@ -111,6 +111,12 @@ export function installDynamicButtonEffect() {
 
                         if (dropdown) dropdown.style.display = "block";
                         ribbonMenu.classList.add("selected");
+
+                        // iframe フォーカス中にリボンを開いた後、同じ iframe をクリックしても blur 経由で確実にメニューが閉じるようにする
+                        if (document.activeElement && document.activeElement.tagName === "IFRAME") {
+                            document.activeElement.blur();
+                            window.focus();
+                        }
                     }
 
                     e.preventDefault();

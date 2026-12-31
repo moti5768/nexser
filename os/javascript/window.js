@@ -1,7 +1,7 @@
 // window.js
 import { saveWindowSize, loadWindowSize } from "./window-size-db.js";
 import { themeColor, themeColor2, inactiveThemeColor, inactiveThemeColor2 } from "./apps/settings.js";
-import { attachContextMenu } from "./context-menu.js";
+import { attachContextMenu, hideContextMenu } from "./context-menu.js";
 import { setupRibbon } from "./ribbon.js";
 import { killProcess } from "./kernel.js";
 import { playSystemEventSound } from './sounds.js';
@@ -55,7 +55,52 @@ function installGlobalMouseHandler() {
         }
     });
 
-    // ★ 追加: iframe（クロスオリジン含む）クリック時の手前表示対応（MDI子ウィンドウ対応）
+    // ★ Windows標準挙動：iframe（クロスオリジン含む）1クリック目の前面化・メニュー閉鎖・iframe間直接切替対応
+    let lastActiveIframe = null;
+    let iframeSwitchWatcher = null;
+
+    const closeFloatingMenusOnIframeActivate = () => {
+        hideContextMenu();
+        const startMenu = document.getElementById("start-menu");
+        const startBtn = document.getElementById("start-btn");
+        if (startMenu) startMenu.style.display = "none";
+        if (startBtn) startBtn.classList.remove("pressed");
+        document.querySelectorAll(".ribbon-dropdown").forEach(dd => { dd.style.display = "none"; });
+        document.querySelectorAll(".ribbon-menu").forEach(m => m.classList.remove("selected"));
+        document.querySelectorAll(".tree-panel").forEach(tp => { tp.style.display = "none"; });
+    };
+
+    const activateIframeOwnerWindow = (iframeEl) => {
+        if (!iframeEl || iframeEl.tagName !== "IFRAME") return;
+        closeFloatingMenusOnIframeActivate();
+
+        const mdiChild = iframeEl.closest(".mdi-child-window");
+        if (mdiChild && typeof mdiChild._mdiFocus === "function") {
+            const parentWin = mdiChild._mdiParent;
+            if (mdiChild.classList.contains("inactive-window") || parentWin?.classList.contains("inactive-window")) {
+                mdiChild._mdiFocus();
+                if (parentWin) refreshTopWindow(parentWin);
+            }
+            return;
+        }
+
+        const win = iframeEl.closest(".window");
+        if (win && !win._modal && win.classList.contains("inactive-window")) {
+            bringToFront(win, { skipFocus: true });
+            refreshTopWindow(win);
+        }
+    };
+
+    const stopIframeSwitchWatcher = () => {
+        if (iframeSwitchWatcher !== null) {
+            clearInterval(iframeSwitchWatcher);
+            iframeSwitchWatcher = null;
+        }
+        lastActiveIframe = null;
+    };
+
+    window.addEventListener("focus", stopIframeSwitchWatcher);
+
     window.addEventListener("blur", () => {
         // フォーカスの切り替わりが完了するまでイベントループを1つ回す
         setTimeout(() => {
@@ -63,15 +108,22 @@ function installGlobalMouseHandler() {
 
             // 現在フォーカスされているのが iframe 要素だった場合
             if (active && active.tagName === "IFRAME") {
-                const mdiChild = active.closest(".mdi-child-window");
-                if (mdiChild && typeof mdiChild._mdiFocus === "function") {
-                    mdiChild._mdiFocus();
-                    return;
-                }
-                const win = active.closest(".window");
-                // その iframe が属するウィンドウがあれば、最前面に移動させる
-                if (win && !win._modal) {
-                    bringToFront(win);
+                lastActiveIframe = active;
+                activateIframeOwnerWindow(active);
+
+                // iframe操作中のみ、別ウィンドウのiframeへ直接クリック移動したケースを軽量監視
+                if (iframeSwitchWatcher === null) {
+                    iframeSwitchWatcher = setInterval(() => {
+                        const cur = document.activeElement;
+                        if (!cur || cur.tagName !== "IFRAME") {
+                            stopIframeSwitchWatcher();
+                            return;
+                        }
+                        if (cur !== lastActiveIframe) {
+                            lastActiveIframe = cur;
+                            activateIframeOwnerWindow(cur);
+                        }
+                    }, 100);
                 }
             }
         }, 0);
@@ -87,6 +139,11 @@ let lastFocusedWindow = null;
 /* ===== 全ウィンドウ色リセット ===== */
 export function resetAllTitleBars() {
     lastFocusedWindow = null;
+    // デスクトップクリック後に同じ iframe を再クリックしても確実に blur が発火するようフォーカスを戻す
+    if (document.activeElement && document.activeElement.tagName === "IFRAME") {
+        document.activeElement.blur();
+        window.focus();
+    }
     const inactiveBg = inactiveThemeColor2
         ? `linear-gradient(90deg, ${inactiveThemeColor || DEFAULT_COLOR}, ${inactiveThemeColor2})`
         : (inactiveThemeColor || DEFAULT_COLOR);
@@ -300,11 +357,18 @@ ${!options.hideStatus ? `
         if (screen) screen.scrollTop = screen.scrollHeight;
     };
 
-    const focus = () => {
-        bringToFront(w);
+    const focus = (e) => {
+        const wasInactive = w.classList.contains("inactive-window");
+        const isClickingIframe = e?.target?.tagName === "IFRAME";
+        bringToFront(w, { skipFocus: isClickingIframe });
         if (w._modal) {
             refreshTopWindow(w);
             return;
+        }
+
+        // 非アクティブ状態からのクリック時は rAF 待ちせず即座に inactive-window を外す
+        if (wasInactive) {
+            refreshTopWindow(w);
         }
 
         if (w.dataset.minimized === "true") restoreWindow();
@@ -1314,7 +1378,7 @@ export function resetWindowIdCounter() {
 }
 
 /* ===== ウィンドウ前面化 ===== */
-export function bringToFront(win) {
+export function bringToFront(win, options = {}) {
     if (!win || win.classList.contains("ime-toolbar-window")) return; // ⭐ ツールバーならスルー
     lastFocusedWindow = win;
     const wins = Array.from(document.querySelectorAll(".window:not(.ime-toolbar-window)")); // ⭐ ツールバーを除外
@@ -1349,7 +1413,17 @@ export function bringToFront(win) {
         }));
     }
 
-    if (!win.contains(document.activeElement) && win.style.visibility !== "hidden") {
+    // iframe フォーカス中や Pointer Lock 中は親ウィンドウへ focus() を奪わない
+    const activeEl = document.activeElement;
+    const hasPointerLock = Boolean(document.pointerLockElement);
+    const isIframeActiveInWin = Boolean(activeEl && activeEl.tagName === "IFRAME" && win.contains(activeEl));
+    if (
+        !options.skipFocus &&
+        !hasPointerLock &&
+        !isIframeActiveInWin &&
+        !win.contains(activeEl) &&
+        win.style.visibility !== "hidden"
+    ) {
         win.setAttribute("tabindex", "-1");
         win.focus();
     }
@@ -4181,7 +4255,7 @@ export function initWindowAPI() {
         minimizeWindowById: (id) => minimizeWindowById(id),
         maximizeWindowById: (id) => maximizeWindowById(id),
         focusWindowById: (id) => focusWindowById(id),
-        bringToFront: (win) => bringToFront(win),
+        bringToFront: (win, options) => bringToFront(win, options),
         destroyWindow: (win) => destroyWindow(win),
         detachWindowResources: (win) => detachWindowResources(win),
         removeAllTaskbarButtons: () => removeAllTaskbarButtons(),

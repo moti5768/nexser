@@ -116,7 +116,7 @@ export default async function BrowserApp(root, options = {}) {
             <button class="browser-go button" style="padding: 2px 10px; font-size: 12px;">Go</button>
         </div>
         <div class="browser-dropzone" style="flex: 1; position: relative; width: 100%; height: calc(100% - 32px);">
-            <iframe src="${currentUrl.replace(/"/g, '&quot;')}" class="browser-frame" style="width: 100%; height: 100%; border: none; background: #fff;" sandbox="allow-same-origin allow-scripts allow-popups allow-forms"></iframe>
+            <iframe src="${currentUrl.replace(/"/g, '&quot;')}" class="browser-frame" style="width: 100%; height: 100%; border: none; background: #fff;" sandbox="allow-same-origin allow-scripts allow-popups allow-forms allow-pointer-lock"></iframe>
         </div>
     `;
 
