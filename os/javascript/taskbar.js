@@ -106,7 +106,17 @@ function ensureTaskbarAreas(taskbar, signal) {
     // 長押しによる連続スクロールの処理
     let scrollInterval = null;
 
+    function stopScrolling() {
+        if (scrollInterval !== null) {
+            clearInterval(scrollInterval);
+            scrollInterval = null;
+        }
+        scrollPrevBtn.classList.remove("pressed");
+        scrollNextBtn.classList.remove("pressed");
+    }
+
     function startScrolling(direction) {
+        stopScrolling();
         const isVert = taskbar.classList.contains("vertical");
         const scrollAmount = 40; // 1回あたりのスクロールピクセル数
 
@@ -122,14 +132,7 @@ function ensureTaskbarAreas(taskbar, signal) {
         scrollInterval = setInterval(doScroll, 80); // 80ms間隔で連続スクロール
     }
 
-    function stopScrolling() {
-        if (scrollInterval) {
-            clearInterval(scrollInterval);
-            scrollInterval = null;
-        }
-    }
-
-    // スクロールボタンへのイベントリスナー登録（マウス＆タッチ対応）
+    // スクロールボタンへのイベントリスナー登録（マウス＆タッチ対応・signal一括管理）
     [
         { btn: scrollPrevBtn, dir: -1 },
         { btn: scrollNextBtn, dir: 1 }
@@ -141,15 +144,18 @@ function ensureTaskbarAreas(taskbar, signal) {
         };
         const handleEnd = () => {
             stopScrolling();
-            btn.classList.remove("pressed");
         };
 
-        btn.addEventListener("mousedown", handleStart);
-        btn.addEventListener("mouseup", handleEnd);
-        btn.addEventListener("mouseleave", handleEnd);
-        btn.addEventListener("touchstart", handleStart, { passive: false });
-        btn.addEventListener("touchend", handleEnd);
+        btn.addEventListener("mousedown", handleStart, { signal });
+        btn.addEventListener("mouseup", handleEnd, { signal });
+        btn.addEventListener("mouseleave", handleEnd, { signal });
+        btn.addEventListener("touchstart", handleStart, { passive: false, signal });
+        btn.addEventListener("touchend", handleEnd, { signal });
+        btn.addEventListener("touchcancel", handleEnd, { signal });
     });
+
+    window.addEventListener("mouseup", stopScrolling, { signal });
+    window.addEventListener("blur", stopScrolling, { signal });
 
     if (!trayArea) {
         trayArea = document.createElement("div");
@@ -357,8 +363,8 @@ export async function initTaskbar() {
                         const desktop = document.getElementById("os-root") || document.body;
                         desktop.appendChild(taskbar);
 
-                        // 2. ウィンドウモードで上書きされたスタイルをクリア
-                        taskbar.style.position = "absolute";
+                        // 2. ウィンドウモードで上書きされたスタイルをクリア（CSS本来の fixed へ復元）
+                        taskbar.style.position = "fixed";
                         taskbar.style.borderRadius = "";
                         taskbar.style.border = "";
                         taskbar.style.boxShadow = "";
@@ -678,7 +684,10 @@ export async function initTaskbar() {
             }
         });
 
-        setupResizeHandle();
+        if (!resizing || !currentHandle || currentHandle.dataset.position !== currentPosition) {
+            setupResizeHandle();
+            if (currentHandle) currentHandle.dataset.position = currentPosition;
+        }
         updateAutoHideEffect();
         updateAllTaskbarButtonModes();
         window.dispatchEvent(new Event("desktop-resize"));
@@ -829,8 +838,8 @@ export async function initTaskbar() {
         }
     }, { signal });
 
-    // リサイズの終了イベント
-    document.addEventListener("mouseup", async () => {
+    // リサイズの終了イベント（mouseup / blur 共通でシールド残留を防止）
+    const finishTaskbarResize = async () => {
         if (!resizing) return;
         resizing = false;
 
@@ -839,22 +848,46 @@ export async function initTaskbar() {
         let finalSize = taskbarSize;
         if (resizePreview) {
             const isVert = currentPosition === "left" || currentPosition === "right";
-            finalSize = parseInt(isVert ? resizePreview.style.width : resizePreview.style.height);
+            finalSize = parseInt(isVert ? resizePreview.style.width : resizePreview.style.height, 10) || taskbarSize;
             resizePreview.remove();
             resizePreview = null;
         }
 
         await saveSetting("taskbarSize", finalSize);
         applyTaskbarLayout(currentPosition, finalSize);
-    }, { signal });
+    };
+    document.addEventListener("mouseup", finishTaskbarResize, { signal });
+    window.addEventListener("blur", finishTaskbarResize, { signal });
 
     // ドラッグによる上下左右配置移動（ドッキング）
     (function enableTaskbarDragPosition() {
         let isDragging = false;
         let dragPreview = null;
+        let dragShield = null;
         let targetPos = currentPosition;
 
+        const finishTaskbarDrag = async () => {
+            if (!isDragging) return;
+            isDragging = false;
+
+            if (dragShield) {
+                dragShield.remove();
+                dragShield = null;
+            }
+            if (dragPreview) {
+                dragPreview.remove();
+                dragPreview = null;
+            }
+            document.body.style.userSelect = "";
+
+            if (targetPos !== currentPosition) {
+                await saveSetting("taskbarPosition", targetPos);
+                applyTaskbarLayout(targetPos, taskbarSize);
+            }
+        };
+
         taskbar.addEventListener("mousedown", e => {
+            if (e.button !== 0) return;
             if (
                 e.target.closest("#start-btn") ||
                 e.target.closest(".taskbar-window-btn") ||
@@ -866,6 +899,18 @@ export async function initTaskbar() {
             ) return;
             isDragging = true;
             targetPos = currentPosition;
+            document.body.style.userSelect = "none";
+
+            // iframe 上を通過してもマウスイベントを奪われないよう全画面シールドを張る
+            dragShield = document.createElement("div");
+            Object.assign(dragShield.style, {
+                position: "fixed",
+                inset: "0",
+                zIndex: 9998,
+                background: "transparent",
+                cursor: "move"
+            });
+            document.body.appendChild(dragShield);
 
             if (ENABLE_TASKBAR_PREVIEW) {
                 dragPreview = document.createElement("div");
@@ -880,7 +925,7 @@ export async function initTaskbar() {
                 });
                 document.body.appendChild(dragPreview);
             }
-        });
+        }, { signal });
 
         document.addEventListener("mousemove", e => {
             if (!isDragging) return;
@@ -924,20 +969,13 @@ export async function initTaskbar() {
             }
         }, { signal });
 
-        document.addEventListener("mouseup", async () => {
-            if (!isDragging) return;
-            isDragging = false;
-
-            if (dragPreview) {
-                dragPreview.remove();
-                dragPreview = null;
-            }
-
-            if (targetPos !== currentPosition) {
-                await saveSetting("taskbarPosition", targetPos);
-                applyTaskbarLayout(targetPos, taskbarSize);
-            }
-        }, { signal });
+        document.addEventListener("mouseup", finishTaskbarDrag, { signal });
+        window.addEventListener("blur", finishTaskbarDrag, { signal });
+        signal.addEventListener("abort", () => {
+            if (dragShield) { dragShield.remove(); dragShield = null; }
+            if (dragPreview) { dragPreview.remove(); dragPreview = null; }
+            document.body.style.userSelect = "";
+        }, { once: true });
     })();
 
     // ウィンドウリサイズ時の各種位置補正（複数あった処理を統合＆軽量化）

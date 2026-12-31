@@ -206,20 +206,26 @@ export function resolveFS(path, cwd = "C:/", root = FS) {
  * 堅牢性向上: ".." や "." の相対パス計算に対応し、ディレクトリトラバーサルを防止
  */
 export function normalizePath(path, cwd = "C:/") {
-    if (!path || path === ".") return cwd;
+    const cleanCwd = cwd.includes("\\") ? cwd.replace(/\\/g, "/") : cwd;
+    const normalizedCwd = /^c:(?:\/|$)/i.test(cleanCwd)
+        ? "C:" + cleanCwd.slice(2)
+        : cleanCwd;
+
+    if (!path || path === ".") return normalizedCwd;
 
     const cleanInput = path.includes("\\") ? path.replace(/\\/g, "/") : path;
-    const cleanCwd = cwd.includes("\\") ? cwd.replace(/\\/g, "/") : cwd;
 
-    // 「C:」や「C」単体、または「C:/」で始まる場合の判定
+    // 「C:」「c:」「C」単体、または「C:/」「c:/」で始まる場合の判定
     let fullPath;
-    if (cleanInput === "C:" || cleanInput === "C" || cleanInput.startsWith("C:/")) {
-        // "C" や "C:" が来たら強制的に "C:/" に補正する
-        fullPath = (cleanInput === "C" || cleanInput === "C:") ? "C:/" : cleanInput;
+    if (cleanInput === "C" || /^c:$/i.test(cleanInput)) {
+        // "C" や "C:" / "c:" が来たら強制的に "C:/" に補正する
+        fullPath = "C:/";
+    } else if (/^c:\//i.test(cleanInput)) {
+        fullPath = "C:/" + cleanInput.slice(3);
     } else if (cleanInput.startsWith("/")) {
         fullPath = "C:/" + cleanInput.slice(1);
     } else {
-        fullPath = cleanCwd.replace(/\/$/, "") + "/" + cleanInput;
+        fullPath = normalizedCwd.replace(/\/$/, "") + "/" + cleanInput;
     }
 
     // 分割と相対パス解決

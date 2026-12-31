@@ -304,7 +304,7 @@ export function reorderNodeKeys(nodePath, orderedKeys) {
 
     const childBackup = {};
     for (const k of Object.keys(rawNode)) {
-        if (!PROTECTED_KEYS.has(k)) {
+        if (isChildNodeObject(rawNode[k])) {
             childBackup[k] = rawNode[k];
             delete rawNode[k];
         }
@@ -463,7 +463,7 @@ function wrapProxy(obj, path = "") {
                 return false;
             }
 
-            if (PROTECTED_KEYS.has(prop) && target.system === true && Object.hasOwn(target, prop)) {
+            if (prop !== "lastModified" && PROTECTED_KEYS.has(prop) && target.system === true && Object.hasOwn(target, prop)) {
                 return true;
             }
 

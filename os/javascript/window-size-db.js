@@ -1,7 +1,14 @@
 // window-size-db.js
 import { openDB } from "./db.js";
+import { getStorageHalted } from "./fs-db.js";
 
 const STORE = "window-size";
+
+function isWriteBlocked() {
+    if (typeof getStorageHalted === "function" && getStorageHalted()) return true;
+    const state = typeof window !== "undefined" ? window.nexser?.kernelAPI?.getSystemState?.() : null;
+    return Boolean(state?.isSystemDead);
+}
 
 /**
  * IndexedDBのストア操作を共通化するヘルパー
@@ -15,8 +22,8 @@ async function withStore(mode, callback) {
 
     return new Promise((resolve, reject) => {
         tx.oncomplete = () => resolve();
-        tx.onerror = () => reject(tx.error);
-        tx.onabort = () => reject(new Error("Transaction aborted"));
+        tx.onerror = () => reject(tx.error || new Error("Transaction error"));
+        tx.onabort = () => reject(tx.error || new Error("Transaction aborted"));
 
         try {
             callback(store, tx);
@@ -27,11 +34,11 @@ async function withStore(mode, callback) {
 }
 
 export async function saveWindowSize(key, size) {
+    if (isWriteBlocked()) return false;
     try {
         await withStore("readwrite", (store) => {
             store.put(size, key);
         });
-        console.log(`Window size saved: ${key}`);
         return true;
     } catch (e) {
         console.error("saveWindowSize failed:", e);
@@ -46,9 +53,6 @@ export async function loadWindowSize(key) {
             const req = store.get(key);
             req.onsuccess = () => {
                 result = req.result ?? null;
-            };
-            req.onerror = () => {
-                throw req.error;
             };
         });
         return result;

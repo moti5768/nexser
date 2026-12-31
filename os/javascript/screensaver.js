@@ -121,10 +121,17 @@ async function refreshSettings() {
 /**
  * タイマーをリセットする（ユーザー操作時に呼ばれる）
  */
-function resetIdleTimer() {
+let lastMouseResetTime = 0;
+
+function resetIdleTimer(e) {
     if (isScreensaverActive) {
         stopScreensaver();
+    } else if (e?.type === "mousemove") {
+        const now = performance.now();
+        if (now - lastMouseResetTime < 500) return;
+        lastMouseResetTime = now;
     }
+
     if (idleTimer) {
         clearTimeout(idleTimer);
         idleTimer = null;
@@ -151,6 +158,10 @@ function startScreensaver() {
         currentType === "none"
     ) return;
     isScreensaverActive = true;
+
+    if (document.pointerLockElement && typeof document.exitPointerLock === "function") {
+        try { document.exitPointerLock(); } catch (_) { }
+    }
 
     // オーバーレイとなる全画面の要素を作成
     screensaverLayer = document.createElement("div");
@@ -212,13 +223,17 @@ export function startPreview(container, type) {
     }
 
     const cleanup = renderScreensaver(container, type, false);
-    currentPreviewCleanup = () => {
+    let stopped = false;
+    const wrappedCleanup = () => {
+        if (stopped) return;
+        stopped = true;
         cleanup?.();
-        if (currentPreviewCleanup) {
+        if (currentPreviewCleanup === wrappedCleanup) {
             currentPreviewCleanup = null;
         }
     };
-    return currentPreviewCleanup;
+    currentPreviewCleanup = wrappedCleanup;
+    return wrappedCleanup;
 }
 
 /**
@@ -653,6 +668,7 @@ function renderScreensaver(container, type, isFullscreen) {
  */
 export function stopScreensaverService() {
     isScreensaverServiceActive = false;
+    lastMouseResetTime = 0;
 
     if (idleTimer) {
         clearTimeout(idleTimer);

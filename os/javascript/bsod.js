@@ -18,6 +18,9 @@ const ERROR_MAP = {
 export function showBSOD(message, error = null) {
     if (isDead) return;
     isDead = true;
+    if (typeof document !== "undefined" && document.pointerLockElement && typeof document.exitPointerLock === "function") {
+        try { document.exitPointerLock(); } catch (_) { }
+    }
     window.dispatchEvent(new Event("nexser-bsod"));
 
     // 🔥 ブルースクリーン発生時に #os-root 要素のみを削除する

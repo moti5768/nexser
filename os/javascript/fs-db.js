@@ -179,9 +179,21 @@ function writeLargeFilesToStore(fileStore, largeFiles) {
     });
 }
 
-function deletePrefixFromStore(store, prefix, protectedKeys = null) {
+function isProtectedStoreKey(key, protectedKeys, protectChunks) {
+    if (!protectedKeys) return false;
+    if (protectedKeys.has(key)) return true;
+    if (protectChunks && typeof key === "string") {
+        const chunkIdx = key.indexOf("/__chunk_");
+        if (chunkIdx !== -1 && protectedKeys.has(key.substring(0, chunkIdx))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function deletePrefixFromStore(store, prefix, protectedKeys = null, protectChunks = false) {
     return new Promise((resolve, reject) => {
-        if (!protectedKeys || !protectedKeys.has(prefix)) {
+        if (!isProtectedStoreKey(prefix, protectedKeys, protectChunks)) {
             store.delete(prefix);
         }
         const range = IDBKeyRange.bound(`${prefix}/`, `${prefix}/\uffff`, false, false);
@@ -190,7 +202,7 @@ function deletePrefixFromStore(store, prefix, protectedKeys = null) {
             const cursor = e.target.result;
             if (cursor) {
                 const key = cursor.primaryKey;
-                if (!protectedKeys || !protectedKeys.has(key)) {
+                if (!isProtectedStoreKey(key, protectedKeys, protectChunks)) {
                     store.delete(key);
                 }
                 cursor.continue();
@@ -304,11 +316,14 @@ export async function deleteFileContentRecursive(path) {
         const tx = db.transaction([STORE_FILES], "readwrite");
         const store = tx.objectStore(STORE_FILES);
 
-        deletePrefixFromStore(store, path);
-
         tx.oncomplete = () => resolve();
         tx.onerror = (e) => reject(e?.target?.error || tx.error || new Error("Transaction error during file deletion"));
         tx.onabort = (e) => reject(e?.target?.error || tx.error || new Error("Transaction aborted during file deletion"));
+
+        deletePrefixFromStore(store, path).catch(err => {
+            try { tx.abort(); } catch (_) { }
+            reject(err);
+        });
     });
 }
 
@@ -385,8 +400,8 @@ export async function saveNodeDiff(rootFS, dirtyPaths = [], deletedPaths = [], m
 
                 const deleteTasks = [];
                 for (const delPath of deletedPaths) {
-                    deleteTasks.push(deletePrefixFromStore(delKvStore, `${NODE_PREFIX}${delPath}`, protectedKvKeys));
-                    deleteTasks.push(deletePrefixFromStore(delFileStore, delPath, protectedFileKeys));
+                    deleteTasks.push(deletePrefixFromStore(delKvStore, `${NODE_PREFIX}${delPath}`, protectedKvKeys, false));
+                    deleteTasks.push(deletePrefixFromStore(delFileStore, delPath, protectedFileKeys, true));
                 }
                 for (const lPath of largeFiles.keys()) {
                     deleteTasks.push(deletePrefixFromStore(delFileStore, lPath));

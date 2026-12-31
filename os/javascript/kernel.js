@@ -28,10 +28,19 @@ import {
 } from "./file-associations.js";
 import { dbGet, dbSet, setStorageHalted } from "./fs-db.js";
 import { unlockFilesByPid, setFSReadOnly, forceSave, isFileLocked } from "./fs.js";
-import { setKernelWindowCreator, createWindow as createRawWindow } from "./window.js";
+import { setKernelWindowCreator, createWindow as createRawWindow, on as onWindowEvent } from "./window.js";
 import { setupRibbon } from "./ribbon.js";
 
 const LOG_STORAGE_KEY = "nexser_system_logs_v1";
+
+function escapeHTML(str) {
+    return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+}
 
 const getWindowAPI = () => window.nexser?.windowAPI;
 
@@ -1505,6 +1514,7 @@ async function launchApp(item, path, options) {
     const pid = pidCounter++;
     const appSettingNamespace = basename(processPath).replace(/\.app$/i, "").toLowerCase();
 
+    const ownedWindows = new Set();
     const resources = {
         disposed: false,
         timeouts: new Set(),
@@ -1513,9 +1523,9 @@ async function launchApp(item, path, options) {
         windowUnsubscribers: new Set(),
         blobUrls: new Set(),
         styles: new Set(),
-        compiledModules: new Map()
+        compiledModules: new Map(),
+        ownedWindows
     };
-    const ownedWindows = new Set();
 
     const isProcessActive = () => !resources.disposed && !isSystemDead && !window.nexser?.isLoggingOff && isGuiActive;
 
@@ -2123,28 +2133,59 @@ async function launchApp(item, path, options) {
     if (isExplorer) explorerWindows.set(explorerTargetKey, win);
 }
 
-/* --- 共通：全プロセス共有のDOM離脱監視オブザーバー --- */
-let sharedProcessDomObserver = null;
+/* --- 共通：プロセスDOM離脱監視（windowDestroyed購読＋直下のみ監視で内部DOM更新負荷をゼロ化） --- */
+let sharedProcessWindowEventSubscribed = false;
+let sharedDesktopObserver = null;
+let observedDesktopEl = null;
+let sharedBodyObserver = null;
 let domSweepScheduled = false;
 
+function scheduleDisconnectedProcessSweep() {
+    if (domSweepScheduled || processes.size === 0) return;
+    domSweepScheduled = true;
+
+    queueMicrotask(() => {
+        domSweepScheduled = false;
+        for (const [procKey, proc] of Array.from(processes.entries())) {
+            if (proc.window && !proc.window.isConnected) {
+                killProcess(procKey);
+            }
+        }
+    });
+}
+
 function ensureSharedProcessDomObserver() {
-    if (sharedProcessDomObserver || typeof document === "undefined" || !document.body) return;
+    if (typeof document === "undefined" || !document.body) return;
 
-    sharedProcessDomObserver = new MutationObserver(() => {
-        if (domSweepScheduled || processes.size === 0) return;
-        domSweepScheduled = true;
-
-        queueMicrotask(() => {
-            domSweepScheduled = false;
-            for (const [procKey, proc] of Array.from(processes.entries())) {
-                if (proc.window && !proc.window.isConnected) {
-                    killProcess(procKey);
-                }
+    if (!sharedProcessWindowEventSubscribed) {
+        sharedProcessWindowEventSubscribed = true;
+        onWindowEvent("windowDestroyed", (detail) => {
+            const winEl = detail?.element;
+            const procKey = winEl?.dataset?.processKey;
+            if (procKey && processes.has(procKey)) {
+                killProcess(procKey);
+            } else {
+                scheduleDisconnectedProcessSweep();
             }
         });
-    });
+    }
 
-    sharedProcessDomObserver.observe(document.body, { childList: true, subtree: true });
+    // document.body 直下のみ（subtree: false）を監視（モーダルや直下ウィンドウの直接remove対策）
+    if (!sharedBodyObserver) {
+        sharedBodyObserver = new MutationObserver(scheduleDisconnectedProcessSweep);
+        sharedBodyObserver.observe(document.body, { childList: true });
+    }
+
+    // #desktop 直下のみ（subtree: false）を監視（再起動で #desktop が差し替わったら自動再接続）
+    const desktopEl = document.getElementById("desktop");
+    if (desktopEl && desktopEl !== observedDesktopEl) {
+        if (sharedDesktopObserver) {
+            sharedDesktopObserver.disconnect();
+        }
+        observedDesktopEl = desktopEl;
+        sharedDesktopObserver = new MutationObserver(scheduleDisconnectedProcessSweep);
+        sharedDesktopObserver.observe(desktopEl, { childList: true });
+    }
 }
 
 /* --- 共通：プロセス登録ヘルパー --- */
@@ -2271,6 +2312,16 @@ export function killProcess(key) {
                 resources.blobUrls?.clear();
                 resources.styles?.clear();
                 resources.compiledModules?.clear();
+                resources.ownedWindows?.forEach(subWin => {
+                    if (!subWin || subWin === win) return;
+                    try {
+                        if (typeof getWindowAPI()?.detachWindowResources === "function") {
+                            getWindowAPI().detachWindowResources(subWin);
+                        }
+                        if (subWin.isConnected) subWin.remove();
+                    } catch (_) { }
+                });
+                resources.ownedWindows?.clear();
             } catch (resErr) {
                 console.warn(`[Kernel] Resource cleanup warning (PID: ${pid}):`, resErr);
             }
@@ -2626,7 +2677,7 @@ export async function logOff() {
     // 通常のアプリケーションウィンドウが開いている場合のみ、実行中アプリの一覧付き確認ダイアログを表示
     if (hasNormalWindow) {
         isLogoffPromptOpen = true;
-        const appListHtml = userApps.map(app => `<div style="padding: 2px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">• ${app.name} <span style="color: #666; font-size: 11px;">(PID: ${app.pid}, 稼働: ${app.uptime}秒)</span></div>`).join("");
+        const appListHtml = userApps.map(app => `<div style="padding: 2px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">• ${escapeHTML(app.name)} <span style="color: #666; font-size: 11px;">(PID: ${escapeHTML(app.pid)}, 稼働: ${escapeHTML(app.uptime)}秒)</span></div>`).join("");
 
         const confirmMessage = `以下のアプリケーションが実行中です。システムをログオフすると、未保存のデータが失われる可能性があります。<br><br>` +
             `<b>終了予定のプロセス (${userApps.length}件):</b>` +

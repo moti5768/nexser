@@ -5,9 +5,43 @@ import { resolveFS } from "./fs-utils.js";
 let audioCtx = null;
 let isSoundHalted = false;
 
-// 再生中のオーディオインスタンスを保持するセット（GCによる音声途切れ・未再生を防止）
+// 再生中のオーディオインスタンスと一時ObjectURLを保持する管理構造
 const activeAudios = new Set();
+const audioObjectUrls = new WeakMap();
 const pendingGestureCleanups = new Set();
+
+function releaseAudioResource(audio) {
+    if (!audio) return;
+    activeAudios.delete(audio);
+    const objUrl = audioObjectUrls.get(audio);
+    if (objUrl) {
+        audioObjectUrls.delete(audio);
+        try { URL.revokeObjectURL(objUrl); } catch (_) { }
+    }
+}
+
+function createAudioFromData(audioData) {
+    let srcUrl = null;
+    let createdObjUrl = null;
+
+    if (typeof audioData === "string") {
+        srcUrl = audioData;
+    } else if (audioData instanceof Blob) {
+        createdObjUrl = URL.createObjectURL(audioData);
+        srcUrl = createdObjUrl;
+    } else if (audioData instanceof ArrayBuffer || ArrayBuffer.isView(audioData)) {
+        createdObjUrl = URL.createObjectURL(new Blob([audioData]));
+        srcUrl = createdObjUrl;
+    } else {
+        return null;
+    }
+
+    const audio = new Audio(srcUrl);
+    if (createdObjUrl) {
+        audioObjectUrls.set(audio, createdObjUrl);
+    }
+    return audio;
+}
 
 export function stopAllSounds() {
     for (const cleanup of Array.from(pendingGestureCleanups)) {
@@ -20,6 +54,7 @@ export function stopAllSounds() {
             audio.pause();
             audio.currentTime = 0;
         } catch (_) { }
+        releaseAudioResource(audio);
     }
     activeAudios.clear();
 
@@ -127,16 +162,16 @@ export async function playSavedAudio(path) {
             const { getFileContent } = await import("./fs-db.js");
             audioData = await getFileContent(`C:/Programs/Music/${path}`);
         }
-        if (audioData) {
-            const audio = new Audio(audioData);
+        if (audioData && !isSoundHalted) {
+            const audio = createAudioFromData(audioData);
+            if (!audio) return;
 
-            // GCによる破棄を防ぐためSetに保持し、終了時に削除
             activeAudios.add(audio);
-            audio.onended = () => activeAudios.delete(audio);
-            audio.onerror = () => activeAudios.delete(audio);
+            audio.onended = () => releaseAudioResource(audio);
+            audio.onerror = () => releaseAudioResource(audio);
 
             audio.play().catch(err => {
-                activeAudios.delete(audio);
+                releaseAudioResource(audio);
                 console.error(err);
             });
         }
@@ -169,24 +204,25 @@ export async function playSystemEventSound(eventName) {
                 }
 
                 if (audioData && !isSoundHalted) {
-                    const audio = new Audio(audioData);
+                    const audio = createAudioFromData(audioData);
+                    if (!audio) return;
 
-                    // GCによる破棄を防ぐためSetに保持し、終了時に削除
                     activeAudios.add(audio);
-                    audio.onended = () => activeAudios.delete(audio);
-                    audio.onerror = () => activeAudios.delete(audio);
+                    audio.onended = () => releaseAudioResource(audio);
+                    audio.onerror = () => releaseAudioResource(audio);
 
                     audio.play().catch(err => {
-                        activeAudios.delete(audio);
-                        // オートプレイ制限 (NotAllowedError) への対処（click/keydown 相互解除で二重再生を防止）
+                        // オートプレイ制限 (NotAllowedError) 時は ObjectURL を保持したまま初回操作で再試行
                         if (err.name === "NotAllowedError" && !isSoundHalted) {
+                            activeAudios.delete(audio);
                             registerOneShotGesture(() => {
-                                audio.play().then(() => {
-                                    activeAudios.add(audio);
-                                }).catch(() => {
-                                    activeAudios.delete(audio);
+                                activeAudios.add(audio);
+                                audio.play().catch(() => {
+                                    releaseAudioResource(audio);
                                 });
                             });
+                        } else {
+                            releaseAudioResource(audio);
                         }
                     });
                 }

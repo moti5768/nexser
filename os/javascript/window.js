@@ -91,7 +91,18 @@ function installGlobalMouseHandler() {
         }
     };
 
+    let iframeBlurTimer = null;
+
+    const isSystemStoppedForWatcher = () => {
+        const state = window.nexser?.kernelAPI?.getSystemState?.();
+        return Boolean(state?.isSystemDead || state?.isLoggingOff || window.nexser?.isLoggingOff);
+    };
+
     const stopIframeSwitchWatcher = () => {
+        if (iframeBlurTimer !== null) {
+            clearTimeout(iframeBlurTimer);
+            iframeBlurTimer = null;
+        }
         if (iframeSwitchWatcher !== null) {
             clearInterval(iframeSwitchWatcher);
             iframeSwitchWatcher = null;
@@ -100,22 +111,41 @@ function installGlobalMouseHandler() {
     };
 
     window.addEventListener("focus", stopIframeSwitchWatcher);
+    window.addEventListener("nexser-logoff", stopIframeSwitchWatcher);
+    window.addEventListener("nexser-bsod", stopIframeSwitchWatcher);
+    document.addEventListener("visibilitychange", () => {
+        if (document.hidden) {
+            stopIframeSwitchWatcher();
+        }
+    });
 
     window.addEventListener("blur", () => {
+        if (iframeBlurTimer !== null) {
+            clearTimeout(iframeBlurTimer);
+        }
         // フォーカスの切り替わりが完了するまでイベントループを1つ回す
-        setTimeout(() => {
+        iframeBlurTimer = setTimeout(() => {
+            iframeBlurTimer = null;
+            if (document.hidden || isSystemStoppedForWatcher()) {
+                stopIframeSwitchWatcher();
+                return;
+            }
             const active = document.activeElement;
 
             // 現在フォーカスされているのが iframe 要素だった場合
-            if (active && active.tagName === "IFRAME") {
+            if (active && active.isConnected && active.tagName === "IFRAME") {
                 lastActiveIframe = active;
                 activateIframeOwnerWindow(active);
 
                 // iframe操作中のみ、別ウィンドウのiframeへ直接クリック移動したケースを軽量監視
                 if (iframeSwitchWatcher === null) {
                     iframeSwitchWatcher = setInterval(() => {
+                        if (document.hidden || isSystemStoppedForWatcher()) {
+                            stopIframeSwitchWatcher();
+                            return;
+                        }
                         const cur = document.activeElement;
-                        if (!cur || cur.tagName !== "IFRAME") {
+                        if (!cur || !cur.isConnected || cur.tagName !== "IFRAME") {
                             stopIframeSwitchWatcher();
                             return;
                         }
@@ -639,7 +669,10 @@ ${!options.hideStatus ? `
                 w.remove();
             }
         }
-        emit("windowDestroyed", { windowId: w.dataset.windowId, title: w.dataset.title, element: w });
+        if (!w._destroyEventEmitted) {
+            w._destroyEventEmitted = true;
+            emit("windowDestroyed", { windowId: w.dataset.windowId, title: w.dataset.title, element: w });
+        }
         scheduleRefreshTopWindow();
     };
 
@@ -2447,6 +2480,10 @@ if (typeof window !== "undefined") {
 export function detachWindowResources(win) {
     if (!win) return;
 
+    if (lastFocusedWindow === win) {
+        lastFocusedWindow = null;
+    }
+
     if (win._abortController) {
         try { win._abortController.abort(); } catch (_) { }
         win._abortController = null;
@@ -2466,6 +2503,12 @@ export function detachWindowResources(win) {
     }
     win._taskbarBtn = null;
     requestAnimationFrame(updateAllTaskbarButtonModes);
+
+    // 強制終了(killProcess)経由でもモーダル・検索窓・カラーピッカー等へ確実に破棄を通知する
+    if (!win._destroyEventEmitted) {
+        win._destroyEventEmitted = true;
+        emit("windowDestroyed", { windowId: win.dataset?.windowId, title: win.dataset?.title, element: win });
+    }
 
     scheduleRefreshTopWindow();
 }

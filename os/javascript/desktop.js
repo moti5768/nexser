@@ -75,6 +75,11 @@ function resetDesktopInteractiveState() {
 
     const selState = window._desktopSelectionState;
     if (selState) {
+        if (selState.rafId) {
+            cancelAnimationFrame(selState.rafId);
+            selState.rafId = null;
+        }
+        selState.isRafScheduled = false;
         selState.startX = undefined;
         selState.startY = undefined;
         selState.isSelecting = false;
@@ -99,7 +104,7 @@ if (typeof window !== "undefined" && !window._desktopLifecycleHooksInstalled) {
             loadSetting("desktop_iconsPositions"),
             loadSetting("explorerShowFileExtensions")
         ]);
-        if (savedAutoArrange != null) autoArrange = savedAutoArrange;
+        if (savedAutoArrange != null) autoArrange = savedAutoArrange === true || savedAutoArrange === "true";
         if (savedPositions) iconPositions = savedPositions;
         if (savedShowExt != null) {
             showFileExtensions = savedShowExt === true || savedShowExt === "true";
@@ -753,7 +758,12 @@ export function buildDesktop() {
             selectionBox: null,
             startX: undefined,
             startY: undefined,
-            wasDragging: false
+            wasDragging: false,
+            isRafScheduled: false,
+            rafId: null,
+            latestX: 0,
+            latestY: 0,
+            isCtrlPressed: false
         };
     }
     const selState = window._desktopSelectionState;
@@ -795,36 +805,54 @@ export function buildDesktop() {
 
             if (selState.isSelecting && selState.selectionBox) {
                 e.preventDefault();
-                const currentX = e.clientX;
-                const currentY = e.clientY;
-                selState.selectionBox.style.left = Math.min(selState.startX, currentX) + "px";
-                selState.selectionBox.style.top = Math.min(selState.startY, currentY) + "px";
-                selState.selectionBox.style.width = Math.abs(selState.startX - currentX) + "px";
-                selState.selectionBox.style.height = Math.abs(selState.startY - currentY) + "px";
+                selState.latestX = e.clientX;
+                selState.latestY = e.clientY;
+                selState.isCtrlPressed = e.ctrlKey;
 
-                const boxRect = selState.selectionBox.getBoundingClientRect();
-                const iconsContainerCurrent = document.getElementById("desktop-icons");
-                if (!iconsContainerCurrent) return;
-                const icons = iconsContainerCurrent.querySelectorAll(".icon");
+                if (selState.isRafScheduled) return;
+                selState.isRafScheduled = true;
 
-                icons.forEach(item => {
-                    const itemRect = item.getBoundingClientRect();
-                    const isIntersecting = !(
-                        itemRect.right < boxRect.left || itemRect.left > boxRect.right ||
-                        itemRect.bottom < boxRect.top || itemRect.top > boxRect.bottom
-                    );
-                    if (isIntersecting) {
-                        item.classList.add("selected");
-                        globalSelected.items.add(item);
-                    } else if (!e.ctrlKey) {
-                        item.classList.remove("selected");
-                        globalSelected.items.delete(item);
-                    }
+                selState.rafId = requestAnimationFrame(() => {
+                    selState.rafId = null;
+                    selState.isRafScheduled = false;
+                    if (!selState.isSelecting || !selState.selectionBox || selState.startX === undefined) return;
+
+                    const currentX = selState.latestX;
+                    const currentY = selState.latestY;
+                    selState.selectionBox.style.left = Math.min(selState.startX, currentX) + "px";
+                    selState.selectionBox.style.top = Math.min(selState.startY, currentY) + "px";
+                    selState.selectionBox.style.width = Math.abs(selState.startX - currentX) + "px";
+                    selState.selectionBox.style.height = Math.abs(selState.startY - currentY) + "px";
+
+                    const boxRect = selState.selectionBox.getBoundingClientRect();
+                    const iconsContainerCurrent = document.getElementById("desktop-icons");
+                    if (!iconsContainerCurrent) return;
+                    const icons = iconsContainerCurrent.querySelectorAll(".icon");
+
+                    icons.forEach(item => {
+                        const itemRect = item.getBoundingClientRect();
+                        const isIntersecting = !(
+                            itemRect.right < boxRect.left || itemRect.left > boxRect.right ||
+                            itemRect.bottom < boxRect.top || itemRect.top > boxRect.bottom
+                        );
+                        if (isIntersecting) {
+                            item.classList.add("selected");
+                            globalSelected.items.add(item);
+                        } else if (!selState.isCtrlPressed) {
+                            item.classList.remove("selected");
+                            globalSelected.items.delete(item);
+                        }
+                    });
                 });
             }
         });
 
         document.addEventListener("mouseup", () => {
+            if (selState.rafId) {
+                cancelAnimationFrame(selState.rafId);
+                selState.rafId = null;
+            }
+            selState.isRafScheduled = false;
             selState.startX = undefined;
             selState.startY = undefined;
             if (selState.isSelecting) {

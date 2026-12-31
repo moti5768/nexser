@@ -31,16 +31,18 @@ async function load() {
             const req = store.get(KEY);
 
             return new Promise(resolve => {
-                req.onsuccess = () => {
-                    cache = Array.isArray(req.result) ? req.result : [];
+                let settled = false;
+                const finish = (items) => {
+                    if (settled) return;
+                    settled = true;
+                    cache = items;
                     isLoaded = true;
                     resolve(cache);
                 };
-                req.onerror = () => {
-                    cache = [];
-                    isLoaded = true;
-                    resolve(cache);
-                };
+                req.onsuccess = () => finish(Array.isArray(req.result) ? req.result : []);
+                req.onerror = () => finish([]);
+                tx.onerror = () => finish([]);
+                tx.onabort = () => finish([]);
             });
         } catch (e) {
             console.error("recent.js load failed:", e);

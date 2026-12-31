@@ -198,7 +198,15 @@ function addRibbonMenu(ribbon, title, items, dynamicItems = null) {
         ribbon.appendChild(menu);
     }
 
+    let skipNextRefreshTimer = null;
+
     menu._refreshStatus = () => {
+        if (skipNextRefreshTimer !== null) {
+            clearTimeout(skipNextRefreshTimer);
+            skipNextRefreshTimer = null;
+            return;
+        }
+
         refreshers.forEach(fn => fn());
 
         if (dynamicContainer && typeof dynamicItems === "function") {
@@ -216,10 +224,14 @@ function addRibbonMenu(ribbon, title, items, dynamicItems = null) {
         });
     };
 
-    // ★ 外部の開閉処理が _refreshStatus を呼ばないケースでも確実に最新一覧へ同期する
+    // 閉じているメニューを開くときだけ最新一覧へ同期し、同一 mousedown 内の ui.js との二重実行を抑制
     menu.addEventListener("mousedown", (e) => {
         if (e.target.closest(".ribbon-dropdown")) return;
+        if (dropdown.style.display === "block") return;
         menu._refreshStatus();
+        skipNextRefreshTimer = setTimeout(() => {
+            skipNextRefreshTimer = null;
+        }, 0);
     });
 }
 

@@ -181,8 +181,8 @@ export function sanitizeIcon(icon) {
         return trimmed;
     }
 
-    // 3. 絵文字・テキストアイコン（HTMLタグやスクリプト文字を除外し16文字以内）
-    if (trimmed.length <= 16 && !/[<>'"`]/.test(trimmed) && !/^javascript:/i.test(trimmed)) {
+    // 3. 絵文字・テキストアイコン（HTMLタグやスクリプト文字・バックスラッシュを除外し16文字以内）
+    if (trimmed.length <= 16 && !/[<>'"`\\]/.test(trimmed) && !/^javascript:/i.test(trimmed)) {
         return trimmed;
     }
 
@@ -284,7 +284,7 @@ export function registerFileAssociation(ext, appPath = null, icon = null, option
     if (icon !== null && icon !== undefined) {
         const cleanIcon = sanitizeIcon(icon);
         if (!cleanIcon) {
-            throw new Error("無効または安全でないアイコンデータです（絵文字または128KB以下の画像DataURLのみ許可）。");
+            throw new Error("無効または安全でないアイコンデータです（絵文字または512KB以下の画像DataURLのみ許可）。");
         }
         customExtensionIcons.set(normExt, cleanIcon);
     }

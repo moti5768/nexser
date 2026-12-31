@@ -22,10 +22,16 @@ export function attachContextMenu(target, getMenuItems) {
 export function showContextMenu(x, y, items) {
     hideContextMenu();
 
+    // iframe フォーカス中にメニューを開いた後、同じ iframe をクリックして閉じられるようにする
+    if (document.activeElement && document.activeElement.tagName === "IFRAME") {
+        document.activeElement.blur();
+        window.focus();
+    }
+
     const menu = document.createElement("div");
     menu.className = "context-menu";
 
-    // スタイル指定（元のカラーコードとクラシックなボーダーを維持）
+    // スタイル指定（モーダル 10000+ より手前・ブート/ログオフシールド 99990 より奥に配置）
     Object.assign(menu.style, {
         position: "fixed",
         left: x + "px",
@@ -34,7 +40,7 @@ export function showContextMenu(x, y, items) {
         background: "#C3C7CB",
         border: "1px solid",
         borderColor: "#fff #404040 #404040 #fff", // クラシックな3D立体ボーダー
-        zIndex: 9999,
+        zIndex: 20000,
         minWidth: "120px",
         fontSize: "13px",
         userSelect: "none",
@@ -123,8 +129,17 @@ document.addEventListener("mousedown", e => {
     }
 });
 
-// スクロールしたら閉じる
-document.addEventListener("scroll", hideContextMenu, { passive: true });
+// ウィンドウ内部を含むあらゆるスクロールで閉じる（capture: true で非バブリングの scroll を捕捉）
+document.addEventListener("scroll", e => {
+    if (!currentMenu) return;
+    if (e.target instanceof Node && currentMenu.contains(e.target)) return;
+    hideContextMenu();
+}, { passive: true, capture: true });
+
+// リサイズ・ログオフ・BSOD時も確実に閉じる
+window.addEventListener("resize", hideContextMenu);
+window.addEventListener("nexser-logoff", hideContextMenu);
+window.addEventListener("nexser-bsod", hideContextMenu);
 
 // Escapeキーで閉じる
 document.addEventListener("keydown", e => {

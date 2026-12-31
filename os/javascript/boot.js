@@ -1,6 +1,12 @@
 // boot.js
 import { initFS } from './fs.js';
-import { resolveFS, normalizePath as fsNormalizePath, readFileContent } from './fs-utils.js';
+import {
+    resolveFS,
+    normalizePath as fsNormalizePath,
+    readFileContent,
+    isSystemMetaKey,
+    isChildNodeObject
+} from './fs-utils.js';
 import { loadSetting } from "./apps/settings.js";
 import { initScreensaver } from "./screensaver.js";
 import { showBSOD } from "./bsod.js";
@@ -131,13 +137,17 @@ const commands = {
             print(` Directory of ${targetPath}\n`);
 
             Object.entries(node).forEach(([name, val]) => {
-                if (['type', 'entry', 'singleton', 'target', 'system', 'name', 'originalPath'].includes(name)) return;
+                if (isSystemMetaKey(name) || !isChildNodeObject(val)) return;
 
-                if (val.type === 'folder' || !val.type) {
+                if (val.type === 'folder') {
                     print(`<DIR>          ${name}`);
                     dirCount++;
                 } else if (val.type === 'file') {
-                    const size = val.size || (val.content ? val.content.length : 0);
+                    const size = typeof val.size === "number"
+                        ? val.size
+                        : (val.content instanceof Blob
+                            ? val.content.size
+                            : (typeof val.content === "string" && val.content !== "__EXTERNAL_DATA__" ? val.content.length : 0));
                     print(`${String(size).padStart(14)} ${name}`);
                     totalSize += size;
                     fileCount++;
@@ -350,7 +360,7 @@ const commands = {
             if (!node) return print('Path not found');
             if (node.type === 'file') return print(args[0]);
             Object.keys(node)
-                .filter(k => !['type', 'entry', 'singleton', 'target'].includes(k))
+                .filter(k => !isSystemMetaKey(k) && isChildNodeObject(node[k]))
                 .forEach(name => print(name));
         }
     },
@@ -545,26 +555,29 @@ const commands = {
             const root = resolveFS(fsSearchPath);
             if (!root) return print('Path not found');
 
-            function walk(n, depth = 0, ind = '') {
-                // 除外すべきシステムプロパティ
-                const skipKeys = new Set(['type', 'entry', 'singleton', 'target', 'content', 'system', 'name', 'originalPath', 'hidden', 'lastModified']);
+            function walk(n, depth = 0, ind = '', visited = new WeakSet()) {
+                if (!n || typeof n !== "object" || visited.has(n)) return;
+                visited.add(n);
 
-                Object.entries(n).forEach(([name, val]) => {
-                    if (skipKeys.has(name)) return;
+                try {
+                    Object.entries(n).forEach(([name, val]) => {
+                        if (isSystemMetaKey(name) || !isChildNodeObject(val)) return;
 
-                    // フォルダであるかの判定（type が 'folder' または明示的なタイプがないオブジェクト）
-                    const isFolder = typeof val === 'object' && val && (val.type === 'folder' || !val.type);
+                        const isFolder = val.type === 'folder';
 
-                    // フォルダのみ表示フラグが有効な場合で、かつフォルダでない場合はスキップ
-                    if (hasDirFlag && !isFolder) return;
+                        // フォルダのみ表示フラグが有効な場合で、かつフォルダでない場合はスキップ
+                        if (hasDirFlag && !isFolder) return;
 
-                    print(ind + '├─ ' + name);
+                        print(ind + '├─ ' + name);
 
-                    // 子要素がフォルダの場合のみ再帰的に走査
-                    if (isFolder) {
-                        walk(val, depth + 1, ind + '│  ');
-                    }
-                });
+                        // 子要素がフォルダの場合のみ再帰的に走査
+                        if (isFolder) {
+                            walk(val, depth + 1, ind + '│  ', visited);
+                        }
+                    });
+                } finally {
+                    visited.delete(n);
+                }
             }
 
             print(targetPath);
