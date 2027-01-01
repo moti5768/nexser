@@ -859,10 +859,10 @@ ${!options.hideStatus ? `
         let previewZ = winZ + 1;
 
         if (w._modal) {
-            // モーダル自身のプレビューは他のモーダルより手前に配置する
+            // モーダル自身のプレビューは他のモーダルおよびドラッグシールドより手前に配置する
             const allModals = Array.from(document.querySelectorAll(".window")).filter(winEl => winEl._modal);
             const maxModalZ = allModals.reduce((max, winEl) => Math.max(max, parseInt(winEl.style.zIndex) || 10000), 10000);
-            previewZ = Math.max(winZ + 1, maxModalZ + 1);
+            previewZ = Math.max(winZ + 2, maxModalZ + 2, 10003);
         } else {
             // 通常ウィンドウのプレビューはタスクバーおよびモーダルより必ず後ろに制限する
             const taskbarEl = document.getElementById("taskbar");
@@ -938,11 +938,12 @@ ${!options.hideStatus ? `
             focus();
 
             const dragShield = document.createElement("div");
+            const dragShieldZ = w._modal ? Math.max((parseInt(w.style.zIndex, 10) || 10000) + 1, 10002) : 9998;
             Object.assign(dragShield.style, {
                 position: "fixed",
                 top: 0, left: 0,
                 width: "100vw", height: "100vh",
-                zIndex: 9998,
+                zIndex: dragShieldZ,
                 background: "transparent"
             });
             document.body.appendChild(dragShield);
@@ -1161,11 +1162,12 @@ ${!options.hideStatus ? `
             document.body.style.userSelect = "none";
 
             const resizeShield = document.createElement("div");
+            const resizeShieldZ = w._modal ? Math.max((parseInt(w.style.zIndex, 10) || 10000) + 1, 10002) : 9998;
             Object.assign(resizeShield.style, {
                 position: "fixed",
                 top: 0, left: 0,
                 width: "100vw", height: "100vh",
-                zIndex: 9998,
+                zIndex: resizeShieldZ,
                 background: "transparent",
             });
             const cursors = {

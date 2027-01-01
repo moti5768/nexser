@@ -93,6 +93,7 @@ body {
     bottom: 40px;
     /* 初期タスクバー高さ */
     overflow: auto;
+    z-index: 0;
 }
 
 .nexser-custom-icon {

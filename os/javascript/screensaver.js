@@ -171,7 +171,7 @@ function startScreensaver() {
         top: 0; left: 0; width: 100vw; height: 100vh;
         background: black;
         color: white;
-        z-index: 99999; /* 最前面に表示 */
+        z-index: 99995; /* ツールチップ・通常UIより前面、起動/ログオフ進捗(99999)・BSODより背面 */
         overflow: hidden;
         cursor: none
     `;

@@ -799,8 +799,9 @@ export function buildDesktop() {
                     globalSelected.lastSelected = null;
                 }
                 selState.selectionBox = document.createElement("div");
-                selState.selectionBox.style.cssText = "position:fixed; border:1px solid #0078D7; background-color:rgba(0, 120, 215, 0.2); z-index:1000; pointer-events:none;";
-                document.body.appendChild(selState.selectionBox);
+                selState.selectionBox.style.cssText = "position:fixed; border:1px solid #0078D7; background-color:rgba(0, 120, 215, 0.2); z-index:100; pointer-events:none;";
+                const selHost = document.getElementById("desktop-icons") || document.getElementById("desktop") || document.body;
+                selHost.appendChild(selState.selectionBox);
             }
 
             if (selState.isSelecting && selState.selectionBox) {

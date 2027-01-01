@@ -25,7 +25,7 @@ const createTooltip = () => {
         whiteSpace: "nowrap",
         pointerEvents: "none",
         display: "none",
-        zIndex: "99999",
+        zIndex: "30000",
         border: "1px solid black"
     });
     document.body.appendChild(globalTooltip);
