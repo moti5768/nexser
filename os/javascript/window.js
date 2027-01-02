@@ -300,12 +300,341 @@ function installGlobalMouseHandler() {
         }, 0);
     });
 
+    let resizeClampRaf = null;
+    const clampOpenWindowsToWorkArea = () => {
+        const work = getWorkArea();
+        document.querySelectorAll(".window").forEach(win => {
+            if (
+                win.classList.contains("maximized") ||
+                win.classList.contains("frameless-window") ||
+                win.classList.contains("ime-toolbar-window") ||
+                win.dataset.title === "Taskbar" ||
+                win.dataset.minimized === "true" ||
+                win.style.visibility === "hidden"
+            ) return;
+
+            const rect = win.getBoundingClientRect();
+            const curW = rect.width || parseFloat(win.style.width) || 340;
+            const curH = rect.height || parseFloat(win.style.height) || 160;
+            const curLeft = parseFloat(win.style.left);
+            const curTop = parseFloat(win.style.top);
+            if (Number.isNaN(curLeft) || Number.isNaN(curTop)) return;
+
+            // リサイズ可能かつ画面より大きいウィンドウはワークエリア内に収める
+            const canResize = !win._controlState || win._controlState.resize !== false;
+            if (!win._modal && canResize) {
+                if (curW > work.width) win.style.width = `${Math.max(200, work.width)}px`;
+                if (curH > work.height) win.style.height = `${Math.max(110, work.height)}px`;
+            }
+
+            // タイトルバーを必ず掴める位置へクランプ
+            const maxLeft = Math.max(work.left, work.right - Math.min(curW, 120));
+            const maxTop = Math.max(work.top, work.bottom - 40);
+            const nextLeft = Math.round(Math.max(work.left, Math.min(curLeft, maxLeft)));
+            const nextTop = Math.round(Math.max(work.top, Math.min(curTop, maxTop)));
+
+            if (nextLeft !== Math.round(curLeft)) win.style.left = `${nextLeft}px`;
+            if (nextTop !== Math.round(curTop)) win.style.top = `${nextTop}px`;
+        });
+    };
+
     window.addEventListener("resize", () => {
         refreshMaximizedWindows();
+        if (resizeClampRaf !== null) return;
+        resizeClampRaf = requestAnimationFrame(() => {
+            resizeClampRaf = null;
+            clampOpenWindowsToWorkArea();
+        });
     });
+
+    // ★ OS共通キーボードショートカット（Alt+Tab / Alt+Q スイッチャー, Alt+F4, Ctrl+Esc）
+    let switcherOverlay = null;
+    let switcherItems = [];
+    let switcherIndex = 0;
+
+    const closeTaskSwitcher = (commit = false) => {
+        const selectedWin = commit ? switcherItems[switcherIndex] : null;
+        if (switcherOverlay) {
+            switcherOverlay.remove();
+            switcherOverlay = null;
+        }
+        switcherItems = [];
+        switcherIndex = 0;
+
+        if (selectedWin && selectedWin.isConnected) {
+            if (selectedWin.dataset.minimized === "true") {
+                if (selectedWin._taskbarBtn && selectedWin._taskbarBtn.isConnected) {
+                    selectedWin._taskbarBtn.click();
+                } else {
+                    selectedWin.style.visibility = "visible";
+                    if (!selectedWin.classList.contains("frameless-window")) {
+                        selectedWin.style.pointerEvents = "auto";
+                    }
+                    selectedWin.dataset.minimized = "false";
+                    bringToFront(selectedWin);
+                    refreshTopWindow(selectedWin);
+                }
+            } else {
+                bringToFront(selectedWin);
+                refreshTopWindow(selectedWin);
+            }
+        }
+    };
+
+    const renderTaskSwitcher = () => {
+        if (!switcherOverlay || switcherItems.length === 0) return;
+        const grid = switcherOverlay.querySelector(".nexser-switcher-grid");
+        const label = switcherOverlay.querySelector(".nexser-switcher-label");
+        if (!grid || !label) return;
+
+        grid.querySelectorAll(".nexser-switcher-tile").forEach((tile, idx) => {
+            const isSelected = idx === switcherIndex;
+            tile.style.border = isSelected ? "2px solid #000080" : "2px solid transparent";
+            tile.style.background = isSelected ? "rgba(0, 0, 128, 0.12)" : "transparent";
+        });
+
+        const cur = switcherItems[switcherIndex];
+        const title = cur?.dataset?.title || "Untitled";
+        label.textContent = cur?.dataset?.minimized === "true" ? `${title} [最小化]` : title;
+    };
+
+    const openOrStepTaskSwitcher = (delta = 1) => {
+        if (switcherOverlay) {
+            switcherIndex = (switcherIndex + delta + switcherItems.length) % switcherItems.length;
+            renderTaskSwitcher();
+            return;
+        }
+
+        const list = getTaskSwitcherWindows();
+        if (list.length === 0) return;
+
+        closeFloatingMenusOnIframeActivate();
+        switcherItems = list;
+        // 複数開いていて先頭が現在アクティブなら 2 番目（直前のウィンドウ）を初期選択
+        const topIsActive = !list[0].classList.contains("inactive-window") && list[0].dataset.minimized !== "true";
+        if (list.length > 1 && topIsActive) {
+            switcherIndex = delta >= 0 ? 1 : list.length - 1;
+        } else {
+            switcherIndex = 0;
+        }
+
+        switcherOverlay = document.createElement("div");
+        switcherOverlay.className = "nexser-task-switcher";
+        Object.assign(switcherOverlay.style, {
+            position: "fixed",
+            left: "50%",
+            top: "50%",
+            transform: "translate(-50%, -50%)",
+            zIndex: "25000",
+            background: "#C3C7CB",
+            border: "2px solid",
+            borderColor: "#ffffff #404040 #404040 #ffffff",
+            boxShadow: "2px 2px 0 #000",
+            padding: "12px 14px 10px",
+            minWidth: "240px",
+            maxWidth: "min(560px, 90vw)",
+            boxSizing: "border-box",
+            userSelect: "none",
+            fontFamily: "'MS PGothic', 'MS Gothic', sans-serif",
+            color: "#000"
+        });
+
+        const grid = document.createElement("div");
+        grid.className = "nexser-switcher-grid";
+        Object.assign(grid.style, {
+            display: "flex",
+            flexWrap: "wrap",
+            justifyContent: "center",
+            gap: "6px",
+            marginBottom: "10px"
+        });
+
+        switcherItems.forEach((winEl, idx) => {
+            const tile = document.createElement("div");
+            tile.className = "nexser-switcher-tile";
+            Object.assign(tile.style, {
+                width: "46px",
+                height: "46px",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                boxSizing: "border-box",
+                cursor: "pointer"
+            });
+            const iconWrap = document.createElement("span");
+            iconWrap.style.cssText = "width:32px; height:32px; display:inline-flex; align-items:center; justify-content:center; font-size:24px; line-height:1;";
+            applyIconToElement(iconWrap, winEl._currentIcon || "./icons/file_default.png", "32px");
+            tile.appendChild(iconWrap);
+            tile.addEventListener("mousedown", (ev) => {
+                ev.preventDefault();
+                ev.stopPropagation();
+                switcherIndex = idx;
+                closeTaskSwitcher(true);
+            });
+            grid.appendChild(tile);
+        });
+
+        const label = document.createElement("div");
+        label.className = "nexser-switcher-label";
+        Object.assign(label.style, {
+            padding: "4px 8px",
+            fontSize: "12px",
+            fontWeight: "bold",
+            background: "#C3C7CB",
+            border: "1.5px solid",
+            borderColor: "#7a7a7a #ffffff #ffffff #7a7a7a",
+            whiteSpace: "nowrap",
+            overflow: "hidden",
+            textOverflow: "ellipsis",
+            textAlign: "center"
+        });
+
+        switcherOverlay.appendChild(grid);
+        switcherOverlay.appendChild(label);
+        document.body.appendChild(switcherOverlay);
+        renderTaskSwitcher();
+    };
+
+    const hasBlockingModalOpen = () =>
+        Array.from(document.querySelectorAll(".window")).some(
+            w => w._modal && !w._allowBackgroundClick && w.style.visibility !== "hidden" && w.dataset.minimized !== "true"
+        );
+
+    document.addEventListener("keydown", (e) => {
+        if (e.isComposing || e.keyCode === 229) return;
+        const sysState = window.nexser?.kernelAPI?.getSystemState?.();
+        if (isSystemStoppedForWatcher() || sysState?.isBooting || sysState?.isGuiActive === false) return;
+
+        // スイッチャー表示中の Esc / 矢印操作
+        if (switcherOverlay) {
+            if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                closeTaskSwitcher(false);
+                return;
+            }
+            if (e.key === "ArrowRight") {
+                e.preventDefault();
+                openOrStepTaskSwitcher(1);
+                return;
+            }
+            if (e.key === "ArrowLeft") {
+                e.preventDefault();
+                openOrStepTaskSwitcher(-1);
+                return;
+            }
+        }
+
+        // Alt+Tab（およびブラウザ環境向けフォールバック Alt+Q）でタスクスイッチャー操作
+        if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === "Tab" || e.code === "Tab" || e.key.toLowerCase() === "q")) {
+            if (hasBlockingModalOpen()) return;
+            e.preventDefault();
+            e.stopPropagation();
+            openOrStepTaskSwitcher(e.shiftKey ? -1 : 1);
+            return;
+        }
+
+        // Alt+F4：最前面モーダルまたはアクティブウィンドウを閉じる（onBeforeClose 連動）
+        if (e.altKey && !e.ctrlKey && !e.metaKey && e.key === "F4") {
+            e.preventDefault();
+            e.stopPropagation();
+            closeTaskSwitcher(false);
+
+            const visibleModals = Array.from(document.querySelectorAll(".window"))
+                .filter(w => w._modal && w.style.visibility !== "hidden" && w.dataset.minimized !== "true")
+                .sort((a, b) => (parseInt(b.style.zIndex, 10) || 0) - (parseInt(a.style.zIndex, 10) || 0));
+
+            if (visibleModals.length > 0) {
+                const topModal = visibleModals[0];
+                const canClose = !topModal._controlState || topModal._controlState.close !== false;
+                if (canClose) {
+                    const closeBtn = topModal.querySelector(":scope > .title-bar .close-btn");
+                    if (closeBtn) closeBtn.click();
+                    else topModal._closeDialog?.();
+                }
+                return;
+            }
+
+            const activeWin = getVisibleNormalWindows()
+                .filter(w => !w.classList.contains("inactive-window"))
+                .sort((a, b) => (parseInt(b.style.zIndex, 10) || 0) - (parseInt(a.style.zIndex, 10) || 0))[0];
+
+            if (activeWin && typeof activeWin._destroy === "function") {
+                activeWin._destroy(false);
+            }
+            return;
+        }
+
+        // Ctrl+Esc：Windows標準のスタートメニュー開閉
+        if (e.ctrlKey && !e.altKey && !e.metaKey && e.key === "Escape") {
+            if (hasBlockingModalOpen()) return;
+            const startBtn = document.getElementById("start-btn");
+            if (startBtn) {
+                e.preventDefault();
+                e.stopPropagation();
+                closeTaskSwitcher(false);
+                startBtn.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+            }
+        }
+    }, true);
+
+    window.addEventListener("keyup", (e) => {
+        if (switcherOverlay && (e.key === "Alt" || !e.altKey)) {
+            closeTaskSwitcher(true);
+        }
+    });
+
+    window.addEventListener("blur", () => closeTaskSwitcher(false));
+    window.addEventListener("nexser-logoff", () => closeTaskSwitcher(false));
+    window.addEventListener("nexser-bsod", () => closeTaskSwitcher(false));
 }
 
 let lastFocusedWindow = null;
+const windowMruOrder = [];
+let lastMinimizedAllWindows = [];
+
+function isSwitchableNormalWindow(el) {
+    return Boolean(
+        el &&
+        el.isConnected &&
+        !el._modal &&
+        !el.classList.contains("frameless-window") &&
+        !el.classList.contains("ime-toolbar-window") &&
+        el.dataset.title !== "Taskbar"
+    );
+}
+
+function touchWindowMru(win) {
+    if (!isSwitchableNormalWindow(win)) return;
+    const idx = windowMruOrder.indexOf(win);
+    if (idx !== -1) windowMruOrder.splice(idx, 1);
+    windowMruOrder.unshift(win);
+}
+
+function removeWindowMru(win) {
+    const idx = windowMruOrder.indexOf(win);
+    if (idx !== -1) windowMruOrder.splice(idx, 1);
+    const minIdx = lastMinimizedAllWindows.indexOf(win);
+    if (minIdx !== -1) lastMinimizedAllWindows.splice(minIdx, 1);
+}
+
+function getTaskSwitcherWindows() {
+    const domWins = Array.from(document.querySelectorAll(".window")).filter(isSwitchableNormalWindow);
+    const domSet = new Set(domWins);
+
+    // すでに削除済みの参照を掃除
+    for (let i = windowMruOrder.length - 1; i >= 0; i--) {
+        if (!domSet.has(windowMruOrder[i])) windowMruOrder.splice(i, 1);
+    }
+
+    // MRU 未登録のウィンドウがあれば zIndex 降順で末尾へ補完
+    const inMru = new Set(windowMruOrder);
+    const rest = domWins
+        .filter(w => !inMru.has(w))
+        .sort((a, b) => (parseInt(b.style.zIndex, 10) || 0) - (parseInt(a.style.zIndex, 10) || 0));
+
+    return [...windowMruOrder, ...rest];
+}
 
 /* ===== 全ウィンドウ色リセット ===== */
 export function resetAllTitleBars() {
@@ -776,18 +1105,11 @@ ${!options.hideStatus ? `
     // 初期状態をDOMへ反映
     applyControlStates();
 
-    // 【改善後】オブザーバーを廃止し、destroy に後始末を集約して軽量化
-    const destroy = () => {
-        if (!controlState.close) {
-            return;
-        }
+    if (typeof options.onBeforeClose === "function") {
+        w._onBeforeClose = options.onBeforeClose;
+    }
 
-        // ★ MDI親ウィンドウの場合、破棄前に全子ウィンドウのクローズ可否確認とクリーンアップを実行
-        if (w._mdiController) {
-            const canCloseAll = w._mdiController._handleParentClosing();
-            if (!canCloseAll) return;
-        }
-
+    const finalizeDestroy = () => {
         // 1. 共通の後始末（イベントリスナー全解除、サウンド、オーバーレイ削除など）
         abortController.abort(); // メモリリーク防止
 
@@ -820,11 +1142,64 @@ ${!options.hideStatus ? `
             emit("windowDestroyed", { windowId: w.dataset.windowId, title: w.dataset.title, element: w });
         }
         scheduleRefreshTopWindow();
+        return true;
+    };
+
+    // 【改善後】オブザーバーを廃止し、destroy に後始末と onBeforeClose 保護を集約
+    const destroy = (force = false) => {
+        const isForce = force === true;
+        if (!isForce && !controlState.close) {
+            return false;
+        }
+        if (w._isClosing) {
+            return false;
+        }
+        w._isClosing = true;
+
+        // ★ MDI親ウィンドウの場合、破棄前に全子ウィンドウのクローズ可否確認を実行
+        if (!isForce && w._mdiController) {
+            const canCloseAll = w._mdiController._handleParentClosing();
+            if (!canCloseAll) {
+                w._isClosing = false;
+                return false;
+            }
+        }
+
+        // ★ アプリ側の未保存確認フック（同期 boolean / 非同期 Promise<boolean> 両対応）
+        if (!isForce && typeof w._onBeforeClose === "function") {
+            try {
+                const allow = w._onBeforeClose({ reason: "close", window: w, force: false });
+                if (allow === false) {
+                    w._isClosing = false;
+                    return false;
+                }
+                if (allow && typeof allow.then === "function") {
+                    return allow.then((resolved) => {
+                        if (resolved === false) {
+                            w._isClosing = false;
+                            return false;
+                        }
+                        if (!w.isConnected) return true;
+                        return finalizeDestroy();
+                    }).catch((err) => {
+                        console.warn("[Window] onBeforeClose error:", err);
+                        w._isClosing = false;
+                        return false;
+                    });
+                }
+            } catch (err) {
+                console.warn("[Window] onBeforeClose error:", err);
+                w._isClosing = false;
+                return false;
+            }
+        }
+
+        return finalizeDestroy();
     };
 
     // 外部から呼べるように要素に参照を持たせる
     w._destroy = destroy;
-    closeBtn?.addEventListener("click", destroy, { signal });
+    closeBtn?.addEventListener("click", () => destroy(false), { signal });
 
     /* ===== 最小化アニメーション ===== */
 
@@ -990,6 +1365,12 @@ ${!options.hideStatus ? `
             scheduleRefreshTopWindow();
         });
     }
+
+    w._clearMaximizedState = () => {
+        maximized = false;
+        w.classList.remove("maximized");
+        w.style.maxHeight = w.dataset.prevMaxHeight || "";
+    };
 
     maxBtn?.addEventListener("click", toggleMaximize);
 
@@ -1557,12 +1938,15 @@ ${!options.hideStatus ? `
 export function resetWindowIdCounter() {
     windowIdCounter = 0;
     windowCascadeCount = 0;
+    windowMruOrder.length = 0;
+    lastMinimizedAllWindows = [];
 }
 
 /* ===== ウィンドウ前面化 ===== */
 export function bringToFront(win, options = {}) {
     if (!win || win.classList.contains("ime-toolbar-window")) return; // ⭐ ツールバーならスルー
     lastFocusedWindow = win;
+    touchWindowMru(win);
     const wins = Array.from(document.querySelectorAll(".window:not(.ime-toolbar-window)")); // ⭐ ツールバーを除外
 
     if (win._modal) {
@@ -1738,6 +2122,7 @@ export function centerWindowOptions(width = 300, height = 150, parentWin = null)
 export function showModalWindow(title, message, options = {}) {
     const modalTitle = options.title != null ? String(options.title) : title;
     const parentWin = options.parentWin;
+    const previouslyFocusedEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
     // --- 1. システム音の再生 ---
     // options.silent が true の場合は再生をスキップ
@@ -1972,6 +2357,15 @@ export function showModalWindow(title, message, options = {}) {
         if (overlay) overlay.remove();
         scheduleRefreshTopWindow();
         if (typeof callback === "function") callback();
+
+        // コールバックで別モーダル等にフォーカスが移っていなければ、元の要素へフォーカス復帰
+        if (
+            previouslyFocusedEl &&
+            previouslyFocusedEl.isConnected &&
+            (!document.activeElement || document.activeElement === document.body)
+        ) {
+            try { previouslyFocusedEl.focus({ preventScroll: true }); } catch (_) { }
+        }
     };
     win._closeDialog = closeDialog;
 
@@ -2052,6 +2446,113 @@ export function showModalWindow(title, message, options = {}) {
             closeDialog(options.onClose);
         }, { capture: true });
     }
+
+    // --- 8. フォーカストラップ & Enter / Esc 標準操作（win._abortController により閉鎖時に自動解除） ---
+    const modalSignal = win._abortController?.signal;
+    const FOCUSABLE_SELECTOR = [
+        "button:not([disabled]):not(.pointer_none)",
+        "[href]",
+        "input:not([disabled]):not([type='hidden'])",
+        "select:not([disabled])",
+        "textarea:not([disabled])",
+        "[tabindex]:not([tabindex='-1'])"
+    ].join(", ");
+
+    const getModalFocusables = () => {
+        const scope = content.querySelectorAll(FOCUSABLE_SELECTOR);
+        const rawList = scope.length > 0 ? Array.from(scope) : Array.from(win.querySelectorAll(FOCUSABLE_SELECTOR));
+        return rawList.filter(el => el.offsetParent !== null || el.getClientRects().length > 0);
+    };
+
+    const isTopBlockingModal = () => {
+        const blockingModals = Array.from(document.querySelectorAll(".window")).filter(
+            w => w._modal && !w._allowBackgroundClick && w.style.visibility !== "hidden" && w.dataset.minimized !== "true"
+        );
+        if (blockingModals.length === 0) return false;
+        const topModal = blockingModals.reduce((maxW, curW) =>
+            (parseInt(curW.style.zIndex, 10) || 0) >= (parseInt(maxW.style.zIndex, 10) || 0) ? curW : maxW
+        );
+        return topModal === win;
+    };
+
+    win.addEventListener("keydown", (e) => {
+        if (e.isComposing || e.keyCode === 229) return;
+
+        // Tab / Shift+Tab フォーカストラップ
+        if (e.key === "Tab") {
+            const focusables = getModalFocusables();
+            if (focusables.length === 0) {
+                e.preventDefault();
+                win.setAttribute("tabindex", "-1");
+                win.focus();
+                return;
+            }
+            const first = focusables[0];
+            const last = focusables[focusables.length - 1];
+            const active = document.activeElement;
+
+            if (e.shiftKey) {
+                if (active === first || !win.contains(active) || active === win) {
+                    e.preventDefault();
+                    last.focus();
+                }
+            } else {
+                if (active === last || !win.contains(active)) {
+                    e.preventDefault();
+                    first.focus();
+                }
+            }
+            return;
+        }
+
+        // Escape による標準キャンセル
+        if (e.key === "Escape") {
+            if (e.defaultPrevented || options.disableEscapeClose === true) return;
+            const canClose = win._controlState ? win._controlState.close : !options.disableClose;
+            if (window.nexser?.isLoggingOff || !canClose) return;
+
+            e.preventDefault();
+            e.stopPropagation();
+
+            const btns = Array.from(win.querySelectorAll(".button-container button:not([disabled])"));
+            const cancelBtn = btns.find(b => /^(キャンセル|いいえ|閉じる|cancel|no|close)$/i.test(b.textContent.trim()));
+            if (cancelBtn) {
+                cancelBtn.click();
+            } else {
+                closeDialog(options.onClose);
+            }
+            return;
+        }
+
+        // Enter による既定ボタン確定（textarea / ボタン上 / 独自処理済み入力欄では干渉しない）
+        if (e.key === "Enter") {
+            if (e.defaultPrevented || options.disableEnterConfirm === true) return;
+            const tag = e.target?.tagName;
+            if (tag === "TEXTAREA" || tag === "BUTTON" || tag === "A" || tag === "SELECT") return;
+
+            const primaryBtn = win.querySelector(".button-container button:not([disabled])");
+            if (primaryBtn) {
+                e.preventDefault();
+                e.stopPropagation();
+                primaryBtn.click();
+            }
+        }
+    }, { signal: modalSignal });
+
+    // ブロック中モーダル表示時に外部へフォーカスが抜けた場合は即座にモーダル内へ戻す
+    document.addEventListener("focusin", (e) => {
+        if (!win.isConnected || win._allowBackgroundClick) return;
+        if (win.contains(e.target)) return;
+        if (!isTopBlockingModal()) return;
+
+        const focusables = getModalFocusables();
+        if (focusables.length > 0) {
+            focusables[0].focus();
+        } else {
+            win.setAttribute("tabindex", "-1");
+            win.focus();
+        }
+    }, { signal: modalSignal });
 
     return content;
 }
@@ -2226,6 +2727,530 @@ export function progressWindow(title, itemName, options = {}) {
         },
         close: forceClose
     };
+}
+
+/* ===== OS共通：ファイルを開く / 名前を付けて保存ダイアログ ===== */
+async function showFileDialog(mode = "open", options = {}) {
+    const isSaveMode = mode === "save";
+    const [fsUtils, fsMod] = await Promise.all([
+        import("./fs-utils.js"),
+        import("./fs.js")
+    ]);
+
+    const { resolveFS, resolveFSWithPath, normalizePath, validateName, isSystemMetaKey, isChildNodeObject } = fsUtils;
+    const isFSReadOnly = fsMod?.isFSReadOnly;
+
+    const toCleanDir = (rawPath) => {
+        const resolved = resolveFSWithPath(rawPath || "C:/Desktop");
+        const base = resolved ? resolved.canonicalPath : normalizePath(rawPath || "C:/Desktop");
+        const stripped = base.replace(/\/+$/, "");
+        return stripped || "C:";
+    };
+
+    const resolveFolderNode = (dirPath) => {
+        const node = resolveFS(dirPath) || (dirPath === "C:" ? resolveFS("C:/") : null);
+        return node && node.type === "folder" ? node : null;
+    };
+
+    const joinPath = (dirPath, name) => (dirPath === "C:" ? `C:/${name}` : `${dirPath}/${name}`);
+
+    const rawFilters = Array.isArray(options.filters) && options.filters.length > 0
+        ? options.filters
+        : [{ label: "すべてのファイル (*.*)", extensions: ["*"] }];
+
+    const filters = rawFilters.map(f => {
+        const exts = Array.isArray(f?.extensions) && f.extensions.length > 0
+            ? f.extensions.map(ext => {
+                const s = String(ext || "").trim().toLowerCase();
+                if (!s || s === "*" || s === "*.*") return "*";
+                return s.startsWith(".") ? s : `.${s}`;
+            })
+            : ["*"];
+        return {
+            label: String(f?.label || `ファイル (${exts.join(", ")})`),
+            extensions: exts
+        };
+    });
+
+    const matchesFilter = (fileName, filter) => {
+        if (!filter || filter.extensions.includes("*")) return true;
+        const lower = String(fileName || "").toLowerCase();
+        return filter.extensions.some(ext => lower.endsWith(ext));
+    };
+
+    // 初期フォルダと初期ファイル名の解決
+    let initialDir = "C:/Programs/Documents";
+    let initialFileName = typeof options.defaultFileName === "string" ? options.defaultFileName : "";
+    const rawInitial = options.initialPath || options.defaultPath;
+
+    if (typeof rawInitial === "string" && rawInitial.trim()) {
+        const cleaned = toCleanDir(rawInitial);
+        const existingNode = resolveFS(cleaned);
+        if (existingNode && existingNode.type === "folder") {
+            initialDir = cleaned;
+        } else {
+            const lastSlash = cleaned.lastIndexOf("/");
+            if (lastSlash > 0) {
+                const candidateDir = cleaned.slice(0, lastSlash) || "C:";
+                const candidateName = cleaned.slice(lastSlash + 1);
+                if (resolveFolderNode(candidateDir)) {
+                    initialDir = candidateDir;
+                    if (!initialFileName && candidateName) {
+                        initialFileName = candidateName;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!resolveFolderNode(initialDir)) {
+        initialDir = resolveFolderNode("C:/Programs/Documents")
+            ? "C:/Programs/Documents"
+            : (resolveFolderNode("C:/Desktop") ? "C:/Desktop" : "C:");
+    }
+
+    return new Promise((resolve) => {
+        let settled = false;
+        let currentDir = initialDir;
+        let activeFilterIdx = 0;
+        let selectedRow = null;
+        let unsubDestroy = null;
+
+        const finish = (value) => {
+            if (settled) return;
+            settled = true;
+            if (typeof unsubDestroy === "function") {
+                unsubDestroy();
+                unsubDestroy = null;
+            }
+            resolve(value);
+        };
+
+        const dialogTitle = options.title || (isSaveMode ? "名前を付けて保存" : "ファイルを開く");
+        const content = showModalWindow(dialogTitle, "", {
+            parentWin: options.parentWin || null,
+            width: options.width || 500,
+            height: options.height || 390,
+            overlay: options.overlay !== false,
+            resizable: true,
+            allowDuplicate: true,
+            silent: true,
+            buttons: [],
+            disableEnterConfirm: true,
+            onClose: () => finish(null)
+        });
+
+        const modalWin = content.closest(".window") || content.parentElement;
+
+        // 親ウィンドウ破棄や強制終了時にも Promise が未解決のまま残らないよう監視
+        unsubDestroy = on("windowDestroyed", (detail) => {
+            if (
+                detail?.element === modalWin ||
+                (options.parentWin && detail?.element === options.parentWin) ||
+                !modalWin?.isConnected
+            ) {
+                finish(null);
+            }
+        });
+
+        content.style.cssText = "display:flex; flex-direction:column; height:100%; padding:10px; box-sizing:border-box; gap:8px; background:#C3C7CB; color:#000; font-size:12px; user-select:none;";
+        content.innerHTML = `
+            <div style="display:flex; align-items:center; gap:6px; flex-shrink:0;">
+                <span style="white-space:nowrap; min-width:68px;">${isSaveMode ? "保存する場所:" : "場所:"}</span>
+                <select class="fd-dir-select" style="flex:1; height:24px; font-size:12px; padding:1px 4px; box-sizing:border-box;"></select>
+                <button type="button" class="fd-up-btn button" data-tooltip="上の階層へ" style="width:26px; height:24px; padding:0; cursor:pointer;">↑</button>
+            </div>
+            <div class="fd-list border" tabindex="0" style="flex:1 1 auto; min-height:120px; background:#fff; overflow-y:auto; padding:2px; box-sizing:border-box; outline:none;"></div>
+            <div style="display:grid; grid-template-columns:84px 1fr 84px; gap:6px 8px; align-items:center; flex-shrink:0;">
+                <span class="fd-name-label" style="white-space:nowrap; cursor:default;">ファイル名(N):</span>
+                <input type="text" class="fd-name-input" style="width:100%; height:24px; padding:2px 4px; box-sizing:border-box; font-size:12px; background:#fff; color:#000;">
+                <button type="button" class="fd-submit-btn button" style="height:24px; cursor:pointer; font-weight:bold;">${isSaveMode ? "保存" : "開く"}</button>
+
+                <span class="fd-filter-label" style="white-space:nowrap; cursor:default;">ファイルの種類:</span>
+                <select class="fd-filter-select" style="width:100%; height:24px; padding:1px 4px; box-sizing:border-box; font-size:12px;"></select>
+                <button type="button" class="fd-cancel-btn button" style="height:24px; cursor:pointer;">キャンセル</button>
+            </div>
+        `;
+
+        const dirSelect = content.querySelector(".fd-dir-select");
+        const upBtn = content.querySelector(".fd-up-btn");
+        const listEl = content.querySelector(".fd-list");
+        const nameInput = content.querySelector(".fd-name-input");
+        const filterSelect = content.querySelector(".fd-filter-select");
+        const submitBtn = content.querySelector(".fd-submit-btn");
+        const cancelBtn = content.querySelector(".fd-cancel-btn");
+
+        nameInput.value = initialFileName;
+
+        filters.forEach((f, idx) => {
+            const opt = document.createElement("option");
+            opt.value = String(idx);
+            opt.textContent = f.label;
+            filterSelect.appendChild(opt);
+        });
+
+        const presetDirs = [
+            { path: "C:", label: "PC (C:)" },
+            { path: "C:/Desktop", label: "デスクトップ (C:/Desktop)" },
+            { path: "C:/Programs/Documents", label: "ドキュメント (C:/Programs/Documents)" },
+            { path: "C:/Programs/Picture", label: "ピクチャ (C:/Programs/Picture)" },
+            { path: "C:/Programs/Music", label: "ミュージック (C:/Programs/Music)" },
+            { path: "C:/Programs/Movie", label: "ムービー (C:/Programs/Movie)" }
+        ];
+
+        const syncDirSelect = () => {
+            currentDir = toCleanDir(currentDir);
+            dirSelect.innerHTML = "";
+            let matchedOptionValue = null;
+            presetDirs.forEach(({ path, label }) => {
+                if (!resolveFolderNode(path)) return;
+                const opt = document.createElement("option");
+                opt.value = path;
+                opt.textContent = label;
+                if (path.toLowerCase() === currentDir.toLowerCase()) {
+                    matchedOptionValue = path;
+                }
+                dirSelect.appendChild(opt);
+            });
+            if (!matchedOptionValue) {
+                const curOpt = document.createElement("option");
+                curOpt.value = currentDir;
+                curOpt.textContent = currentDir;
+                dirSelect.appendChild(curOpt);
+                matchedOptionValue = currentDir;
+            }
+            dirSelect.value = matchedOptionValue;
+
+            const isAtRoot = currentDir === "C:";
+            upBtn.disabled = isAtRoot;
+            upBtn.classList.toggle("pointer_none", isAtRoot);
+        };
+
+        const setSelectedRow = (row) => {
+            if (selectedRow) {
+                selectedRow.style.background = "";
+                selectedRow.style.color = "";
+            }
+            selectedRow = row || null;
+            if (selectedRow) {
+                selectedRow.style.background = "#000080";
+                selectedRow.style.color = "#fff";
+                selectedRow.scrollIntoView({ block: "nearest" });
+            }
+        };
+
+        const renderList = () => {
+            syncDirSelect();
+            listEl.innerHTML = "";
+            selectedRow = null;
+
+            const folderNode = resolveFolderNode(currentDir);
+            if (!folderNode) return;
+
+            const curFilter = filters[activeFilterIdx];
+            const showHidden = Boolean(options.showHidden);
+            const entries = [];
+
+            for (const key of Object.keys(folderNode)) {
+                if (isSystemMetaKey(key)) continue;
+                const child = folderNode[key];
+                if (!isChildNodeObject(child)) continue;
+                if (!showHidden && child.hidden) continue;
+
+                if (child.type === "folder") {
+                    entries.push({ name: key, node: child, isFolder: true });
+                } else if (child.type === "file" && matchesFilter(key, curFilter)) {
+                    entries.push({ name: key, node: child, isFolder: false });
+                }
+            }
+
+            entries.sort((a, b) => {
+                if (a.isFolder !== b.isFolder) return a.isFolder ? -1 : 1;
+                return a.name.localeCompare(b.name, "ja");
+            });
+
+            if (entries.length === 0) {
+                const emptyMsg = document.createElement("div");
+                emptyMsg.textContent = "(表示できる項目がありません)";
+                emptyMsg.style.cssText = "padding:8px; color:#666; font-size:12px;";
+                listEl.appendChild(emptyMsg);
+                return;
+            }
+
+            const frag = document.createDocumentFragment();
+            entries.forEach(({ name, node, isFolder }) => {
+                const fullPath = joinPath(currentDir, name);
+                const row = document.createElement("div");
+                row.className = "fd-item";
+                row.dataset.name = name;
+                row.dataset.type = isFolder ? "folder" : "file";
+                row.dataset.path = fullPath;
+                row.style.cssText = "display:flex; align-items:center; gap:6px; padding:3px 6px; cursor:pointer; white-space:nowrap; overflow:hidden;";
+
+                const iconSpan = document.createElement("span");
+                iconSpan.style.cssText = "width:16px; height:16px; flex-shrink:0; display:inline-flex; align-items:center; justify-content:center; line-height:1;";
+                applyIconToElement(iconSpan, getIcon(name, node, fullPath, currentDir), "16px");
+
+                const nameSpan = document.createElement("span");
+                nameSpan.textContent = name;
+                nameSpan.style.cssText = "overflow:hidden; text-overflow:ellipsis; flex:1;";
+
+                row.appendChild(iconSpan);
+                row.appendChild(nameSpan);
+
+                row.addEventListener("click", () => {
+                    setSelectedRow(row);
+                    if (!isFolder) {
+                        nameInput.value = name;
+                    }
+                });
+
+                row.addEventListener("dblclick", () => {
+                    setSelectedRow(row);
+                    if (isFolder) {
+                        currentDir = fullPath;
+                        renderList();
+                    } else {
+                        nameInput.value = name;
+                        handleSubmit();
+                    }
+                });
+
+                frag.appendChild(row);
+            });
+
+            listEl.appendChild(frag);
+        };
+
+        const goUpDirectory = () => {
+            if (currentDir === "C:") return;
+            const parts = currentDir.split("/");
+            parts.pop();
+            const nextDir = parts.join("/") || "C:";
+            if (resolveFolderNode(nextDir)) {
+                currentDir = nextDir;
+                renderList();
+            }
+        };
+
+        const closeWithResult = (result) => {
+            if (typeof modalWin?._closeDialog === "function") {
+                modalWin._closeDialog(() => finish(result));
+            } else {
+                finish(result);
+            }
+        };
+
+        const buildReturnValue = (finalPath) => {
+            if (options.returnDetails === true) {
+                const lastSlash = finalPath.lastIndexOf("/");
+                return {
+                    path: finalPath,
+                    dir: lastSlash > 0 ? finalPath.slice(0, lastSlash) : "C:",
+                    name: lastSlash > 0 ? finalPath.slice(lastSlash + 1) : finalPath,
+                    node: resolveFS(finalPath) || null
+                };
+            }
+            return finalPath;
+        };
+
+        const handleSubmit = () => {
+            const rawInput = nameInput.value.trim();
+
+            // 入力欄が空でフォルダが選択されている場合はそのフォルダへ移動
+            if (!rawInput) {
+                if (selectedRow && selectedRow.dataset.type === "folder") {
+                    currentDir = selectedRow.dataset.path;
+                    renderList();
+                } else {
+                    alertWindow("ファイル名を入力または選択してください。", { title: dialogTitle, parentWin: modalWin });
+                }
+                return;
+            }
+
+            // パス区切りや相対指定（.. 等）を含む入力はパス解決として扱う
+            const hasPathSep = rawInput.includes("/") || rawInput.includes("\\") || rawInput === ".." || /^c:/i.test(rawInput);
+            let targetDir = currentDir;
+            let fileName = rawInput;
+
+            if (hasPathSep) {
+                const resolvedFull = toCleanDir(normalizePath(rawInput, currentDir === "C:" ? "C:/" : currentDir));
+                const asFolder = resolveFolderNode(resolvedFull);
+                if (asFolder) {
+                    currentDir = resolvedFull;
+                    nameInput.value = "";
+                    renderList();
+                    return;
+                }
+                const lastSlash = resolvedFull.lastIndexOf("/");
+                targetDir = lastSlash > 0 ? resolvedFull.slice(0, lastSlash) : "C:";
+                fileName = lastSlash > 0 ? resolvedFull.slice(lastSlash + 1) : "";
+            } else {
+                // カレント内の既存フォルダ名と一致した場合はそのフォルダを開く（Windows標準挙動）
+                const candidatePath = joinPath(currentDir, fileName);
+                if (resolveFolderNode(candidatePath)) {
+                    currentDir = candidatePath;
+                    nameInput.value = "";
+                    renderList();
+                    return;
+                }
+            }
+
+            if (!resolveFolderNode(targetDir)) {
+                alertWindow(`フォルダ「${targetDir}」が見つかりません。`, { title: dialogTitle, parentWin: modalWin });
+                return;
+            }
+
+            // 保存モード時は拡張子未入力なら現在のフィルタ拡張子を自動補完
+            if (isSaveMode && fileName && !fileName.includes(".")) {
+                const curFilter = filters[activeFilterIdx];
+                const defaultExt = curFilter?.extensions?.find(ext => ext !== "*");
+                if (defaultExt) {
+                    fileName += defaultExt;
+                }
+            }
+
+            const nameError = validateName(fileName);
+            if (nameError) {
+                alertWindow(nameError, { title: dialogTitle, parentWin: modalWin });
+                return;
+            }
+
+            const finalPath = joinPath(targetDir, fileName);
+
+            // パッケージアプリ等からのサンドボックスアクセス制御チェック
+            if (typeof options.pathValidator === "function") {
+                try {
+                    options.pathValidator(finalPath, isSaveMode ? "write" : "read");
+                } catch (secErr) {
+                    alertWindow(secErr?.message || "この場所にはアクセスできません。", { title: "アクセス拒否", parentWin: modalWin });
+                    return;
+                }
+            }
+
+            const existingNode = resolveFS(finalPath);
+
+            if (isSaveMode) {
+                if (typeof isFSReadOnly === "function" && isFSReadOnly()) {
+                    alertWindow("ファイルシステムは現在読み取り専用のため保存できません。", { title: "システム保護", parentWin: modalWin });
+                    return;
+                }
+                if (existingNode && existingNode.type === "folder") {
+                    currentDir = finalPath;
+                    nameInput.value = "";
+                    renderList();
+                    return;
+                }
+                if (existingNode && existingNode.system === true) {
+                    alertWindow(`「${fileName}」はシステム保護されているため上書きできません。`, { title: "システム保護", parentWin: modalWin });
+                    return;
+                }
+                if (existingNode && options.confirmOverwrite !== false) {
+                    confirmWindow(
+                        `「${fileName}」は既に存在します。\n上書きしますか？`,
+                        (ok) => {
+                            if (ok) {
+                                closeWithResult(buildReturnValue(finalPath));
+                            }
+                        },
+                        { title: dialogTitle, parentWin: modalWin, overlay: true }
+                    );
+                    return;
+                }
+                closeWithResult(buildReturnValue(finalPath));
+                return;
+            }
+
+            // 開くモード
+            if (options.mustExist !== false) {
+                if (!existingNode || existingNode.type === "folder") {
+                    alertWindow(`ファイル「${fileName}」が見つかりません。`, { title: dialogTitle, parentWin: modalWin });
+                    return;
+                }
+            }
+            closeWithResult(buildReturnValue(finalPath));
+        };
+
+        dirSelect.addEventListener("change", () => {
+            if (resolveFolderNode(dirSelect.value)) {
+                currentDir = dirSelect.value;
+                renderList();
+            }
+        });
+
+        upBtn.addEventListener("click", goUpDirectory);
+
+        filterSelect.addEventListener("change", () => {
+            activeFilterIdx = Number(filterSelect.value) || 0;
+            renderList();
+        });
+
+        submitBtn.addEventListener("click", handleSubmit);
+        cancelBtn.addEventListener("click", () => closeWithResult(null));
+
+        nameInput.addEventListener("keydown", (e) => {
+            if (e.isComposing || e.keyCode === 229) return;
+            if (e.key === "Enter") {
+                e.preventDefault();
+                e.stopPropagation();
+                handleSubmit();
+            }
+        });
+
+        listEl.addEventListener("keydown", (e) => {
+            const rows = Array.from(listEl.querySelectorAll(".fd-item"));
+            if (e.key === "Backspace") {
+                e.preventDefault();
+                goUpDirectory();
+                return;
+            }
+            if (rows.length === 0) return;
+
+            const curIdx = rows.indexOf(selectedRow);
+            if (e.key === "ArrowDown") {
+                e.preventDefault();
+                const next = rows[curIdx === -1 ? 0 : Math.min(rows.length - 1, curIdx + 1)];
+                setSelectedRow(next);
+                if (next?.dataset.type === "file") nameInput.value = next.dataset.name;
+            } else if (e.key === "ArrowUp") {
+                e.preventDefault();
+                const prev = rows[curIdx === -1 ? rows.length - 1 : Math.max(0, curIdx - 1)];
+                setSelectedRow(prev);
+                if (prev?.dataset.type === "file") nameInput.value = prev.dataset.name;
+            } else if (e.key === "Enter" && selectedRow) {
+                e.preventDefault();
+                e.stopPropagation();
+                if (selectedRow.dataset.type === "folder") {
+                    currentDir = selectedRow.dataset.path;
+                    renderList();
+                } else {
+                    nameInput.value = selectedRow.dataset.name;
+                    handleSubmit();
+                }
+            }
+        });
+
+        renderList();
+        requestAnimationFrame(() => {
+            nameInput.focus();
+            if (initialFileName) {
+                const dotIdx = initialFileName.lastIndexOf(".");
+                if (isSaveMode && dotIdx > 0) {
+                    nameInput.setSelectionRange(0, dotIdx);
+                } else {
+                    nameInput.select();
+                }
+            }
+        });
+    });
+}
+
+export function openFileDialog(options = {}) {
+    return showFileDialog("open", options);
+}
+
+export function saveFileDialog(options = {}) {
+    return showFileDialog("save", options);
 }
 
 export function updateAllTaskbarButtonModes() {
@@ -2439,6 +3464,185 @@ export function refreshMaximizedWindows() {
         }
     });
 }
+/* =========================
+   Desktop Window Arrange API（Windows 95 標準整列・すべて最小化）
+========================= */
+export function getArrangeableWindowCount() {
+    return getVisibleNormalWindows().length;
+}
+
+export function canRestoreMinimizedAll() {
+    lastMinimizedAllWindows = lastMinimizedAllWindows.filter(
+        w => w && w.isConnected && w.dataset.minimized === "true"
+    );
+    return lastMinimizedAllWindows.length > 0;
+}
+
+export function cascadeWindows() {
+    const visible = getVisibleNormalWindows();
+    if (visible.length === 0) return false;
+
+    const activeTop = visible.find(w => !w.classList.contains("inactive-window")) || lastFocusedWindow;
+    const ordered = [...visible].sort((a, b) => {
+        if (a === activeTop) return 1;
+        if (b === activeTop) return -1;
+        return (parseInt(a.style.zIndex, 10) || 0) - (parseInt(b.style.zIndex, 10) || 0);
+    });
+
+    const work = getWorkArea();
+    const targetW = Math.max(240, Math.round(work.width * 0.72));
+    const targetH = Math.max(160, Math.round(work.height * 0.72));
+    const maxLeft = Math.max(work.left, work.right - targetW);
+    const maxTop = Math.max(work.top, work.bottom - targetH);
+    const maxSteps = Math.max(
+        1,
+        Math.floor(Math.min(maxLeft - work.left, maxTop - work.top) / CASCADE_STEP) + 1
+    );
+
+    ordered.forEach((w, idx) => {
+        if (w.classList.contains("maximized")) {
+            w._clearMaximizedState?.();
+        }
+        const canResize = !w._controlState || w._controlState.resize !== false;
+        const step = idx % maxSteps;
+        const colShift = (Math.floor(idx / maxSteps) % 4) * CASCADE_STEP;
+        const left = Math.round(Math.min(maxLeft, work.left + colShift + step * CASCADE_STEP));
+        const top = Math.round(Math.min(maxTop, work.top + step * CASCADE_STEP));
+
+        w.style.left = `${left}px`;
+        w.style.top = `${top}px`;
+        if (canResize) {
+            w.style.width = `${targetW}px`;
+            w.style.height = `${targetH}px`;
+        }
+        bringToFront(w, { skipFocus: idx < ordered.length - 1 });
+    });
+
+    refreshTopWindow(ordered[ordered.length - 1]);
+    return true;
+}
+
+export function tileWindowsHorizontal() {
+    const visible = getVisibleNormalWindows();
+    if (visible.length === 0) return false;
+
+    const ordered = [...visible].sort(
+        (a, b) => (parseInt(b.style.zIndex, 10) || 0) - (parseInt(a.style.zIndex, 10) || 0)
+    );
+    const work = getWorkArea();
+    const eachH = Math.max(110, Math.floor(work.height / ordered.length));
+
+    ordered.forEach((w, idx) => {
+        if (w.classList.contains("maximized")) {
+            w._clearMaximizedState?.();
+        }
+        const canResize = !w._controlState || w._controlState.resize !== false;
+        const top = work.top + idx * eachH;
+        const height = idx === ordered.length - 1
+            ? Math.max(110, work.bottom - top)
+            : eachH;
+
+        w.style.left = `${work.left}px`;
+        w.style.top = `${top}px`;
+        if (canResize) {
+            w.style.width = `${work.width}px`;
+            w.style.height = `${height}px`;
+        }
+    });
+
+    refreshTopWindow(ordered[0]);
+    return true;
+}
+
+export function tileWindowsVertical() {
+    const visible = getVisibleNormalWindows();
+    if (visible.length === 0) return false;
+
+    const ordered = [...visible].sort(
+        (a, b) => (parseInt(b.style.zIndex, 10) || 0) - (parseInt(a.style.zIndex, 10) || 0)
+    );
+    const work = getWorkArea();
+    const eachW = Math.max(200, Math.floor(work.width / ordered.length));
+
+    ordered.forEach((w, idx) => {
+        if (w.classList.contains("maximized")) {
+            w._clearMaximizedState?.();
+        }
+        const canResize = !w._controlState || w._controlState.resize !== false;
+        const left = work.left + idx * eachW;
+        const width = idx === ordered.length - 1
+            ? Math.max(200, work.right - left)
+            : eachW;
+
+        w.style.left = `${left}px`;
+        w.style.top = `${work.top}px`;
+        if (canResize) {
+            w.style.width = `${width}px`;
+            w.style.height = `${work.height}px`;
+        }
+    });
+
+    refreshTopWindow(ordered[0]);
+    return true;
+}
+
+export function minimizeAllWindows() {
+    const targets = getVisibleNormalWindows()
+        .filter(w => (!w._controlState || w._controlState.minimize !== false) && !w._animating)
+        .sort((a, b) => (parseInt(a.style.zIndex, 10) || 0) - (parseInt(b.style.zIndex, 10) || 0));
+
+    if (targets.length === 0) return false;
+
+    playSystemEventSound("minimize");
+    lastMinimizedAllWindows = targets;
+
+    targets.forEach(w => {
+        if (typeof w._ensureTaskbarButton === "function" && !w._taskbarBtn) {
+            w._ensureTaskbarButton(true);
+        }
+        w.style.visibility = "hidden";
+        w.dataset.minimized = "true";
+        if (w._modalOverlay) {
+            w._modalOverlay.style.display = "none";
+        }
+    });
+
+    resetAllTitleBars();
+    scheduleRefreshTopWindow();
+    return true;
+}
+
+export function restoreMinimizedAllWindows() {
+    const targets = lastMinimizedAllWindows.filter(
+        w => w && w.isConnected && w.dataset.minimized === "true" && !w._animating
+    );
+    lastMinimizedAllWindows = [];
+    if (targets.length === 0) return false;
+
+    playSystemEventSound("restore");
+    targets.forEach((w, idx) => {
+        w.style.visibility = "visible";
+        if (!w.classList.contains("frameless-window")) {
+            w.style.pointerEvents = "auto";
+        }
+        w.dataset.minimized = "false";
+        if (w._modalOverlay) {
+            w._modalOverlay.style.display = "";
+        }
+        bringToFront(w, { skipFocus: idx < targets.length - 1 });
+    });
+
+    refreshTopWindow(targets[targets.length - 1]);
+    return true;
+}
+
+export function toggleShowDesktop() {
+    if (getArrangeableWindowCount() > 0) {
+        return minimizeAllWindows();
+    }
+    return restoreMinimizedAllWindows();
+}
+
 export function removeAllTaskbarButtons() {
     taskbarButtons.forEach(btn => btn.remove());
     taskbarButtons.length = 0;
@@ -2533,21 +3737,22 @@ export function maximizeWindowById(id) {
     return true;
 }
 
-export function closeWindowById(id) {
+export function closeWindowById(id, force = false) {
     // ★ ID一致で確実に特定する（MDI子ウィンドウも含む）
     const target = document.querySelector(`.window[data-window-id="${id}"], .mdi-child-window[data-window-id="${id}"]`);
     if (!target) throw new Error(`Invalid window id: ${id}`);
 
-    if (target._controlState && !target._controlState.close) return false;
+    if (!force && target._controlState && !target._controlState.close) return false;
 
     if (typeof target._closeDialog === "function") {
         target._closeDialog();
+        return true;
     } else if (typeof target._destroy === "function") {
-        target._destroy();
+        return target._destroy(force);
     } else {
         target.remove();
+        return true;
     }
-    return true;
 }
 
 export function installWindowContextMenu(w) {
@@ -2649,6 +3854,7 @@ if (typeof window !== "undefined") {
 export function detachWindowResources(win) {
     if (!win) return;
 
+    removeWindowMru(win);
     if (lastFocusedWindow === win) {
         lastFocusedWindow = null;
     }
@@ -2682,18 +3888,17 @@ export function detachWindowResources(win) {
     scheduleRefreshTopWindow();
 }
 
-export function destroyWindow(win) {
-    if (!win) return;
+export function destroyWindow(win, force = false) {
+    if (!win) return false;
 
     if (typeof win._closeDialog === "function") {
         win._closeDialog();
-        return;
+        return true;
     }
 
     // createWindow で定義された共通破棄処理（リスナー解除・タスクバーボタン削除・プロセス終了）を実行
     if (typeof win._destroy === "function") {
-        win._destroy();
-        return;
+        return win._destroy(force);
     }
 
     if (win.dataset && win.dataset.processKey) {
@@ -3883,6 +5088,7 @@ ${childOptions.showStatus ? `<div class="window-statusbar resize_icon">Ready</di
         c._mdiMaximize = () => maximizeChild(false);
         c._mdiRestoreFromMaximize = () => restoreFromMaximize(false);
         c._mdiToggleMaximize = toggleMaximize;
+        c._onBeforeClose = typeof childOptions.onBeforeClose === "function" ? childOptions.onBeforeClose : null;
         c._destroy = destroyChild;
 
         // フォーカスハンドラ
@@ -4361,12 +5567,32 @@ ${childOptions.showStatus ? `<div class="window-statusbar resize_icon">Ready</di
         closeAll,
         syncParentTitle,
         syncTitleBarStates,
-        _handleParentClosing: () => {
-            // 親ウィンドウを閉じる前に各子の onBeforeClose を確認し、すべて許可された場合のみ解放
+        _canParentClose: () => {
+            // 子ウィンドウを破棄せず、すべての子のクローズ許可（controlState.close / onBeforeClose）だけを確認
             for (const child of [...children]) {
                 if (!child.isConnected) continue;
-                const closed = child._destroy ? child._destroy(false) : (child.remove(), true);
-                if (!closed) return false;
+                if (child._controlState && !child._controlState.close) return false;
+                if (typeof child._onBeforeClose === "function") {
+                    const allow = child._onBeforeClose(child, child._mdiContent);
+                    if (allow === false) return false;
+                }
+            }
+            return true;
+        },
+        _handleParentClosing: () => {
+            // 全子の許可を確認してから一括破棄し、途中キャンセルによる部分破棄を防止
+            for (const child of [...children]) {
+                if (!child.isConnected) continue;
+                if (child._controlState && !child._controlState.close) return false;
+                if (typeof child._onBeforeClose === "function") {
+                    const allow = child._onBeforeClose(child, child._mdiContent);
+                    if (allow === false) return false;
+                }
+            }
+            for (const child of [...children]) {
+                if (!child.isConnected) continue;
+                if (child._destroy) child._destroy(true);
+                else child.remove();
             }
             return true;
         }
@@ -4476,12 +5702,12 @@ export function initWindowAPI() {
             }
             return createWindow(title, options);
         },
-        closeWindowById: (id) => closeWindowById(id),
+        closeWindowById: (id, force) => closeWindowById(id, force),
         minimizeWindowById: (id) => minimizeWindowById(id),
         maximizeWindowById: (id) => maximizeWindowById(id),
         focusWindowById: (id) => focusWindowById(id),
         bringToFront: (win, options) => bringToFront(win, options),
-        destroyWindow: (win) => destroyWindow(win),
+        destroyWindow: (win, force) => destroyWindow(win, force),
         detachWindowResources: (win) => detachWindowResources(win),
         removeAllTaskbarButtons: () => removeAllTaskbarButtons(),
         updateWindowTitle: (win, title, isDirty, newNode) => updateWindowTitle(win, title, isDirty, newNode),
@@ -4497,6 +5723,14 @@ export function initWindowAPI() {
         tileMDIChildrenVertical: (parentTarget) => tileMDIChildrenVertical(parentTarget),
         arrangeMDIIcons: (parentTarget) => arrangeMDIIcons(parentTarget),
 
+        // デスクトップ通常ウィンドウ一括整列・デスクトップ表示
+        cascadeWindows: () => cascadeWindows(),
+        tileWindowsHorizontal: () => tileWindowsHorizontal(),
+        tileWindowsVertical: () => tileWindowsVertical(),
+        minimizeAllWindows: () => minimizeAllWindows(),
+        restoreMinimizedAllWindows: () => restoreMinimizedAllWindows(),
+        toggleShowDesktop: () => toggleShowDesktop(),
+
         refreshTopWindow: (forcedTopWindow) => refreshTopWindow(forcedTopWindow),
         scheduleRefreshTopWindow: () => scheduleRefreshTopWindow(),
 
@@ -4508,6 +5742,8 @@ export function initWindowAPI() {
         questionWindow: (message, callback, options) => questionWindow(message, callback, options),
         confirmWindow: (message, callback, options) => confirmWindow(message, callback, options),
         progressWindow: (title, itemName, options) => progressWindow(title, itemName, options),
+        openFileDialog: (options) => openFileDialog(options),
+        saveFileDialog: (options) => saveFileDialog(options),
 
         // ウィンドウ操作の有効/無効切り替え（全ウィンドウ・モーダル対応）
         setWindowControls: (target, controls) => setWindowControls(target, controls),

@@ -1,5 +1,16 @@
 // taskbar.js
-import { resetAllTitleBars, taskbarButtons, updateAllTaskbarButtonModes } from "./window.js";
+import {
+    resetAllTitleBars,
+    taskbarButtons,
+    updateAllTaskbarButtonModes,
+    cascadeWindows,
+    tileWindowsHorizontal,
+    tileWindowsVertical,
+    minimizeAllWindows,
+    restoreMinimizedAllWindows,
+    canRestoreMinimizedAll,
+    getArrangeableWindowCount
+} from "./window.js";
 import { hideContextMenu, attachContextMenu } from "./context-menu.js";
 import { clockDate } from "./apps/clock.js";
 import { saveSetting, loadSetting } from "./apps/settings.js";
@@ -166,10 +177,49 @@ function ensureTaskbarAreas(taskbar, signal) {
     return { startArea, buttonArea, trayArea };
 }
 
-// taskbar.js のコンテキストメニュー部分を共通関数化して使い回す
+// taskbar.js のコンテキストメニュー部分を共通関数化して使い回す（Windows 95 標準項目）
 function setupTaskbarContextMenu(targetElement) {
     attachContextMenu(targetElement, () => {
+        const hasVisibleWindows = getArrangeableWindowCount() > 0;
+        const canUndoMinimizeAll = canRestoreMinimizedAll();
+
         return [
+            {
+                label: "重ねて表示",
+                disabled: !hasVisibleWindows,
+                action: () => cascadeWindows()
+            },
+            {
+                label: "上下に並べて表示",
+                disabled: !hasVisibleWindows,
+                action: () => tileWindowsHorizontal()
+            },
+            {
+                label: "左右に並べて表示",
+                disabled: !hasVisibleWindows,
+                action: () => tileWindowsVertical()
+            },
+            { label: "---" },
+            {
+                label: "すべてのウィンドウを最小化",
+                disabled: !hasVisibleWindows,
+                action: () => minimizeAllWindows()
+            },
+            {
+                label: "最小化を元に戻す",
+                disabled: !canUndoMinimizeAll,
+                action: () => restoreMinimizedAllWindows()
+            },
+            { label: "---" },
+            {
+                label: "タスク マネージャー",
+                action: () => {
+                    window.nexser?.kernelAPI.launch("C:/Programs/Applications/TaskManager.app", {
+                        path: "C:/Programs/Applications/TaskManager.app",
+                        uniqueKey: "C:/Programs/Applications/TaskManager.app"
+                    });
+                }
+            },
             {
                 label: "タスクバーのプロパティ",
                 action: () => {

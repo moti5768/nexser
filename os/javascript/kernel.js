@@ -1589,6 +1589,24 @@ async function launchApp(item, path, options) {
         errorWindow: (...args) => isProcessActive() ? rawWindowAPI.errorWindow?.(...args) : null,
         progressWindow: (...args) => isProcessActive() ? rawWindowAPI.progressWindow?.(...args) : null,
         showModalWindow: (...args) => isProcessActive() ? rawWindowAPI.showModalWindow?.(...args) : null,
+        openFileDialog: async (dlgOpts = {}) => {
+            if (!isProcessActive()) return null;
+            assertPermission("fs:read");
+            const safeOpts = { ...dlgOpts };
+            if (isPackageApp) {
+                safeOpts.pathValidator = (targetPath) => resolveDynamicPath(targetPath, "read");
+            }
+            return await rawWindowAPI.openFileDialog?.(safeOpts);
+        },
+        saveFileDialog: async (dlgOpts = {}) => {
+            if (!isProcessActive()) return null;
+            assertPermission("fs:write");
+            const safeOpts = { ...dlgOpts };
+            if (isPackageApp) {
+                safeOpts.pathValidator = (targetPath) => resolveDynamicPath(targetPath, "write");
+            }
+            return await rawWindowAPI.saveFileDialog?.(safeOpts);
+        },
         updateWindowTitle: (...args) => isProcessActive() ? rawWindowAPI.updateWindowTitle?.(...args) : null,
         bringToFront: (...args) => isProcessActive() ? rawWindowAPI.bringToFront?.(...args) : null,
         setWindowControls: (target, controls) => {
@@ -1743,6 +1761,7 @@ async function launchApp(item, path, options) {
             return sendProcessMessage(pid, targetPid, message);
         },
         onMessage: null,
+        onBeforeClose: null,
         heartbeat: () => {
             if (!isProcessActive()) return;
             const p = processes.get(key);
@@ -2082,6 +2101,23 @@ async function launchApp(item, path, options) {
     const syscall = isPackageApp ? sandboxSyscall : {
         ...baseSyscall,
         restart: () => restartProcess(key)
+    };
+
+    // アプリ側の未保存確認フック（syscall.onBeforeClose / handle.onBeforeClose）をウィンドウ破棄へ接続
+    win._onBeforeClose = async (ctx = {}) => {
+        const currentProc = processes.get(key);
+        if (!currentProc) return true;
+        const hook =
+            (typeof currentProc.syscall?.onBeforeClose === "function" && currentProc.syscall.onBeforeClose) ||
+            (typeof currentProc.handle?.onBeforeClose === "function" && currentProc.handle.onBeforeClose);
+        if (!hook) return true;
+        try {
+            const result = await hook(ctx);
+            return result !== false;
+        } catch (err) {
+            console.warn(`[Kernel] onBeforeClose error (PID: ${pid}):`, err);
+            return true;
+        }
     };
 
     // 起動中の例外時もリソース回収できるよう先に仮登録
@@ -2676,6 +2712,39 @@ export async function logOff() {
         showPromptScreen("nexser logoff");
     };
 
+    // WM_QUERYENDSESSION 相当：各アプリの onBeforeClose({ reason: "logoff" }) を順に確認
+    const confirmAppsBeforeLogoff = async () => {
+        for (const w of activeNormalWindows) {
+            if (!w.isConnected || typeof w._onBeforeClose !== "function") continue;
+
+            // MDI子ウィンドウが未保存キャンセルした場合は親ごと中断（確認のみ行い実破棄は performLogoff に委譲）
+            if (w._mdiController && typeof w._mdiController._canParentClose === "function") {
+                const mdiOk = w._mdiController._canParentClose();
+                if (!mdiOk) return false;
+            }
+
+            try {
+                const procKey = w.dataset.processKey;
+                const proc = processes.get(procKey);
+                const hasHook = Boolean(
+                    typeof proc?.syscall?.onBeforeClose === "function" ||
+                    typeof proc?.handle?.onBeforeClose === "function"
+                );
+                if (hasHook && w.dataset.minimized !== "true") {
+                    getWindowAPI()?.bringToFront(w);
+                }
+
+                const allowed = await w._onBeforeClose({ reason: "logoff", window: w, force: false });
+                if (allowed === false) {
+                    return false;
+                }
+            } catch (err) {
+                console.warn("[Kernel] Logoff onBeforeClose check failed:", err);
+            }
+        }
+        return true;
+    };
+
     // 通常のアプリケーションウィンドウが開いている場合のみ、実行中アプリの一覧付き確認ダイアログを表示
     if (hasNormalWindow) {
         isLogoffPromptOpen = true;
@@ -2689,9 +2758,18 @@ export async function logOff() {
         getWindowAPI()?.confirmWindow(
             confirmMessage,
             async (result) => {
-                isLogoffPromptOpen = false;
-                if (result) {
-                    await performLogoff();
+                if (!result) {
+                    isLogoffPromptOpen = false;
+                    return;
+                }
+                try {
+                    const allAllowed = await confirmAppsBeforeLogoff();
+                    isLogoffPromptOpen = false;
+                    if (allAllowed) {
+                        await performLogoff();
+                    }
+                } catch (_) {
+                    isLogoffPromptOpen = false;
                 }
             },
             {

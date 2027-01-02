@@ -6,14 +6,14 @@ import { getFileContent, deleteFileContentRecursive } from "./fs-db.js";
  * パスを指定してファイルの実データ（文字列 / Blob / ArrayBuffer）を透過的に取得する
  */
 export async function readFileContent(path, cwd = "C:/") {
-    const normalized = normalizePath(path, cwd);
-    const node = resolveFS(normalized);
+    const resolved = resolveFSWithPath(path, cwd);
+    const node = resolved?.node;
     if (!node || (node.type !== "file" && node.type !== "app")) {
         return null;
     }
 
     if (node.content === "__EXTERNAL_DATA__") {
-        return await getFileContent(normalized);
+        return await getFileContent(resolved.canonicalPath);
     }
     return node.content ?? "";
 }
@@ -27,11 +27,12 @@ export function writeFileContent(path, data, cwd = "C:/", ownerPid = "system") {
     }
     return runWithFSOwner(ownerPid, () => {
         const normalized = normalizePath(path, cwd);
-        const existing = resolveFS(normalized);
+        const existingResolved = resolveFSWithPath(normalized);
+        const existing = existingResolved?.node;
 
         if (existing) {
             if (existing.type !== "file" && existing.type !== "app") {
-                throw new Error(`書き込み対象がファイルではありません: ${normalized}`);
+                throw new Error(`書き込み対象がファイルではありません: ${existingResolved.canonicalPath}`);
             }
             existing.content = data;
             return true;
@@ -49,7 +50,8 @@ export function writeFileContent(path, data, cwd = "C:/", ownerPid = "system") {
             throw new Error(`無効なファイル名です (${fileName}): ${nameError}`);
         }
 
-        const parentNode = resolveFS(parentPath);
+        const parentResolved = resolveFSWithPath(parentPath);
+        const parentNode = parentResolved?.node;
         if (!parentNode || parentNode.type !== "folder") {
             throw new Error(`親フォルダが見つかりません: ${parentPath}`);
         }
@@ -73,7 +75,7 @@ export function writeFileContent(path, data, cwd = "C:/", ownerPid = "system") {
 }
 
 /**
- * 指定パスのディレクトリを再帰的に作成する（mkdir -p 相当）
+ * 指定パスのディレクトリを再帰的に作成する（mkdir -p 相当・大文字小文字違いの既存フォルダは再利用）
  */
 export function ensureDirectory(path, cwd = "C:/", ownerPid = "system") {
     if (isFSReadOnly()) {
@@ -88,18 +90,22 @@ export function ensureDirectory(path, cwd = "C:/", ownerPid = "system") {
         for (let i = 0; i < parts.length; i++) {
             const part = parts[i];
             if (i === 0) {
-                if (!cur[part]) throw new Error(`ドライブが見つかりません: ${part}`);
-                cur = cur[part];
+                const driveKey = findChildKeyCaseInsensitive(cur, part, true);
+                if (!driveKey) throw new Error(`ドライブが見つかりません: ${part}`);
+                cur = cur[driveKey];
                 continue;
             }
-            if (!cur[part]) {
+            const existingKey = findChildKeyCaseInsensitive(cur, part, false);
+            if (!existingKey) {
                 const nameError = validateName(part);
                 if (nameError) throw new Error(`無効なフォルダ名です (${part}): ${nameError}`);
                 cur[part] = { type: "folder", lastModified: Date.now() };
-            } else if (cur[part].type !== "folder") {
+                cur = cur[part];
+            } else if (cur[existingKey].type !== "folder") {
                 throw new Error(`ファイルと同名のフォルダは作成できません: ${part}`);
+            } else {
+                cur = cur[existingKey];
             }
-            cur = cur[part];
         }
         return cur;
     });
@@ -109,13 +115,14 @@ export function ensureDirectory(path, cwd = "C:/", ownerPid = "system") {
  * 指定ディレクトリ内の子要素一覧（メタデータ除外済み）を取得する
  */
 export function listDirectory(path, cwd = "C:/") {
-    const normalized = normalizePath(path, cwd).replace(/\/+$/, "") || "C:/";
-    const node = resolveFS(normalized);
+    const resolved = resolveFSWithPath(path, cwd);
+    const node = resolved?.node;
     if (!node || node.type !== "folder") {
-        throw new Error(`フォルダが見つかりません: ${normalized}`);
+        const fallback = normalizePath(path, cwd).replace(/\/+$/, "") || "C:/";
+        throw new Error(`フォルダが見つかりません: ${fallback}`);
     }
 
-    const base = normalized === "C:/" ? "C:" : normalized;
+    const base = resolved.canonicalPath === "C:/" ? "C:" : resolved.canonicalPath.replace(/\/+$/, "");
     const entries = [];
     for (const key of Object.keys(node)) {
         if (isSystemMetaKey(key)) continue;
@@ -137,13 +144,14 @@ export function listDirectory(path, cwd = "C:/") {
  * パスのメタ情報（存在確認・種類・サイズ・更新日時）を取得する
  */
 export function statFS(path, cwd = "C:/") {
-    const normalized = normalizePath(path, cwd).replace(/\/+$/, "") || "C:/";
-    const node = resolveFS(normalized);
+    const resolved = resolveFSWithPath(path, cwd);
+    const node = resolved?.node;
     if (!node) return null;
 
+    const canonical = resolved.canonicalPath;
     return {
-        path: normalized,
-        name: basename(normalized) || "C:",
+        path: canonical,
+        name: basename(canonical) || "C:",
         type: node.type,
         size: typeof node.size === "number" ? node.size : (typeof node.content === "string" && node.content !== "__EXTERNAL_DATA__" ? node.content.length : 0),
         lastModified: node.lastModified || 0,
@@ -169,36 +177,92 @@ export async function deleteFSNode(path, cwd = "C:/", ownerPid = "system") {
 
     const parentPath = normalized.slice(0, lastSlash) || "C:/";
     const targetName = normalized.slice(lastSlash + 1);
-    const parentNode = resolveFS(parentPath);
-    if (!parentNode || !parentNode[targetName]) return false;
+    const parentResolved = resolveFSWithPath(parentPath);
+    const parentNode = parentResolved?.node;
+    if (!parentNode || parentNode.type !== "folder") return false;
 
-    if (parentNode[targetName].system === true) {
-        throw new Error(`システム保護されているため削除できません: ${normalized}`);
+    const actualName = findChildKeyCaseInsensitive(parentNode, targetName, false);
+    if (!actualName || !parentNode[actualName]) return false;
+
+    const parentBase = parentResolved.canonicalPath === "C:/"
+        ? "C:"
+        : parentResolved.canonicalPath.replace(/\/+$/, "");
+    const canonicalTarget = `${parentBase}/${actualName}`;
+
+    if (parentNode[actualName].system === true) {
+        throw new Error(`システム保護されているため削除できません: ${canonicalTarget}`);
     }
 
-    const deleted = runWithFSOwner(ownerPid, () => delete parentNode[targetName]);
+    const deleted = runWithFSOwner(ownerPid, () => delete parentNode[actualName]);
     if (!deleted) {
-        throw new Error(`削除が拒否されました（ロック中または保護対象）: ${normalized}`);
+        throw new Error(`削除が拒否されました（ロック中または保護対象）: ${canonicalTarget}`);
     }
-    await deleteFileContentRecursive(normalized);
+    await deleteFileContentRecursive(canonicalTarget);
     return true;
 }
 
 /**
- * パスからファイルシステム上のノードを解決する
- * 【完全修正版】C: ドライブのルート構造を正しく経由するように対応
+ * フォルダ内の子キーを大文字・小文字を無視して探索し、FS上の実キー名を返す（完全一致を最優先）
  */
-export function resolveFS(path, cwd = "C:/", root = FS) {
+export function findChildKeyCaseInsensitive(container, name, isRootLevel = false) {
+    if (!container || typeof container !== "object" || typeof name !== "string" || !name) {
+        return null;
+    }
+
+    // 1. 高速パス：完全一致
+    if (Object.prototype.hasOwnProperty.call(container, name)) {
+        const val = container[name];
+        if (isRootLevel || !isSystemMetaKey(name) || isChildNodeObject(val)) {
+            return name;
+        }
+    }
+
+    // 2. フォールバック：大文字・小文字を無視して実キーを探索（Windows準拠）
+    const lower = name.toLowerCase();
+    for (const key of Object.keys(container)) {
+        if (!isRootLevel && isSystemMetaKey(key) && !isChildNodeObject(container[key])) {
+            continue;
+        }
+        if (key.toLowerCase() === lower) {
+            return key;
+        }
+    }
+    return null;
+}
+
+/**
+ * パスを大文字・小文字を無視して解決し、対象ノードとFS上の実名パス（canonicalPath）を返す
+ */
+export function resolveFSWithPath(path, cwd = "C:/", root = FS) {
     if (typeof path !== "string") return null;
     const normalized = normalizePath(path, cwd);
     const parts = normalized.split("/").filter(Boolean);
+    if (parts.length === 0) return null;
+
     let cur = root;
-    for (const p of parts) {
+    const actualParts = [];
+
+    for (let i = 0; i < parts.length; i++) {
         if (!cur || typeof cur !== "object") return null;
-        cur = cur[p];
+        const actualKey = findChildKeyCaseInsensitive(cur, parts[i], i === 0);
+        if (!actualKey) return null;
+        cur = cur[actualKey];
         if (!cur) return null;
+        actualParts.push(actualKey);
     }
-    return cur;
+
+    const canonicalPath = actualParts.length === 1 && actualParts[0].endsWith(":")
+        ? `${actualParts[0]}/`
+        : actualParts.join("/");
+
+    return { node: cur, canonicalPath };
+}
+
+/**
+ * パスからファイルシステム上のノードを解決する（Windows準拠：大文字・小文字を無視）
+ */
+export function resolveFS(path, cwd = "C:/", root = FS) {
+    return resolveFSWithPath(path, cwd, root)?.node ?? null;
 }
 
 /**
@@ -350,7 +414,15 @@ export function basename(path) {
 }
 
 export function getUniqueName(parentNode, idealName) {
-    if (!parentNode || !parentNode[idealName]) return idealName;
+    if (!parentNode || !idealName) return idealName;
+
+    const existingLowerNames = new Set(
+        Object.keys(parentNode)
+            .filter(k => !isSystemMetaKey(k) || isChildNodeObject(parentNode[k]))
+            .map(k => k.toLowerCase())
+    );
+
+    if (!existingLowerNames.has(idealName.toLowerCase())) return idealName;
 
     const dotIndex = idealName.lastIndexOf(".");
     const hasExtension = dotIndex > 0;
@@ -360,7 +432,7 @@ export function getUniqueName(parentNode, idealName) {
     let counter = 1;
     let finalName = idealName;
 
-    while (parentNode[finalName]) {
+    while (existingLowerNames.has(finalName.toLowerCase())) {
         finalName = `${base} (${counter++})${ext}`;
     }
 
@@ -368,38 +440,27 @@ export function getUniqueName(parentNode, idealName) {
 }
 
 /**
- * 移動先が自分自身、その子孫になっていないかを厳格にチェックする安全確認関数
+ * 移動先が自分自身、その子孫になっていないかを厳格にチェックする安全確認関数（大文字・小文字無視）
  */
 export function isDescendantOrSelf(sourcePath, targetPath) {
     if (!sourcePath || !targetPath) return false;
 
-    const sourceNode = resolveFS(sourcePath);
+    const sourceResolved = resolveFSWithPath(sourcePath);
+    const sourceNode = sourceResolved?.node;
     if (!sourceNode) return false;
 
-    if (sourceNode.type === "link") {
+    if (sourceNode.type === "link" || sourceNode.type !== "folder") {
         return false;
     }
 
-    if (sourceNode.type !== "folder") {
-        return false;
-    }
-
-    const sourceNorm = normalizePath(sourcePath);
-    const targetNorm = normalizePath(targetPath);
+    const sourceNorm = sourceResolved.canonicalPath.replace(/\/+$/, "").toLowerCase();
+    const targetResolved = resolveFSWithPath(targetPath);
+    const targetNorm = (targetResolved ? targetResolved.canonicalPath : normalizePath(targetPath))
+        .replace(/\/+$/, "")
+        .toLowerCase();
 
     if (sourceNorm === targetNorm) return true;
-
-    let current = targetNorm;
-    let steps = 0;
-    while (current && steps < 100) {
-        if (current === sourceNorm) return true;
-        const lastSlash = current.lastIndexOf("/");
-        if (lastSlash === -1 || lastSlash <= 2) break;
-        current = current.substring(0, lastSlash);
-        steps++;
-    }
-
-    return false;
+    return targetNorm.startsWith(`${sourceNorm}/`);
 }
 
 
@@ -610,9 +671,11 @@ export function clearFSClipboard() {
 }
 
 export function isPathCutInClipboard(parentPath, itemName) {
-    if (!osClipboard || osClipboard.mode !== "cut") return false;
-    const cleanPath = (parentPath || "").replace(/\\/g, "/").replace(/\/+$/, "");
-    return osClipboard.sourcePath === cleanPath && osClipboard.names.includes(itemName);
+    if (!osClipboard || osClipboard.mode !== "cut" || !itemName) return false;
+    const cleanPath = (parentPath || "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+    if (osClipboard.sourcePath.toLowerCase() !== cleanPath) return false;
+    const lowerItem = itemName.toLowerCase();
+    return osClipboard.names.some(n => n.toLowerCase() === lowerItem);
 }
 
 // ========================================================
@@ -622,14 +685,23 @@ export async function renameFSItem(parentPath, oldName, rawNewName) {
     if (isFSReadOnly()) {
         return { ok: false, error: "ファイルシステムは現在読み取り専用のため名前を変更できません。" };
     }
-    const cleanParent = (parentPath || "C:/Desktop").replace(/\\/g, "/").replace(/\/+$/, "");
-    const parentNode = resolveFS(cleanParent);
-    if (!parentNode || !parentNode[oldName]) {
+    const parentResolved = resolveFSWithPath(parentPath || "C:/Desktop");
+    const parentNode = parentResolved?.node;
+    if (!parentNode || parentNode.type !== "folder") {
         return { ok: false, error: "対象アイテムが見つかりません。" };
     }
 
+    const actualOldName = findChildKeyCaseInsensitive(parentNode, oldName, false);
+    if (!actualOldName || !parentNode[actualOldName]) {
+        return { ok: false, error: "対象アイテムが見つかりません。" };
+    }
+
+    const cleanParent = parentResolved.canonicalPath === "C:/"
+        ? "C:"
+        : parentResolved.canonicalPath.replace(/\/+$/, "");
+
     const newName = (rawNewName || "").trim();
-    if (!newName || newName === oldName) {
+    if (!newName || newName === actualOldName) {
         return { ok: true, unchanged: true };
     }
 
@@ -638,26 +710,27 @@ export async function renameFSItem(parentPath, oldName, rawNewName) {
         return { ok: false, error: validationError };
     }
 
-    const rawItem = parentNode[oldName];
+    const rawItem = parentNode[actualOldName];
     if (rawItem.system === true) {
-        return { ok: false, error: `「${oldName}」はシステム保護されているため名前を変更できません。` };
+        return { ok: false, error: `「${actualOldName}」はシステム保護されているため名前を変更できません。` };
     }
 
     const hasConflict = Object.keys(parentNode).some(
-        k => !isSystemMetaKey(k) && isChildNodeObject(parentNode[k]) && k !== oldName && k.toLowerCase() === newName.toLowerCase()
+        k => !isSystemMetaKey(k) && isChildNodeObject(parentNode[k]) && k !== actualOldName && k.toLowerCase() === newName.toLowerCase()
     );
     if (hasConflict) {
         return { ok: false, error: `同じ名前の項目「${newName}」が既に存在します。` };
     }
 
-    const oldFullPath = `${cleanParent}/${oldName}`;
+    const oldFullPath = `${cleanParent}/${actualOldName}`;
     const newFullPath = `${cleanParent}/${newName}`;
+    const lowerOldFullPath = oldFullPath.toLowerCase();
 
     const { forceSave, markDefaultDeleted, unmarkDefaultDeleted, setBulkUpdating, isFileLocked } = await import("./fs.js");
-    const { moveFileContent, deleteFileContentRecursive } = await import("./fs-db.js");
+    const { moveFileContent } = await import("./fs-db.js");
 
     if (isFileLocked(oldFullPath)) {
-        return { ok: false, error: `「${oldName}」または配下のファイルが使用中のため名前を変更できません。` };
+        return { ok: false, error: `「${actualOldName}」または配下のファイルが使用中のため名前を変更できません。` };
     }
 
     const clonedNode = cloneFSNode(rawItem);
@@ -671,10 +744,12 @@ export async function renameFSItem(parentPath, oldName, rawNewName) {
             const child = node[key];
             if (!isChildNodeObject(child)) continue;
             if (child.type === "link" && typeof child.target === "string") {
-                if (child.target === oldFullPath) {
+                const normTarget = normalizePath(child.target).replace(/\/+$/, "");
+                const lowerTarget = normTarget.toLowerCase();
+                if (lowerTarget === lowerOldFullPath) {
                     child.target = newFullPath;
-                } else if (child.target.startsWith(oldFullPath + "/")) {
-                    child.target = newFullPath + child.target.slice(oldFullPath.length);
+                } else if (lowerTarget.startsWith(lowerOldFullPath + "/")) {
+                    child.target = newFullPath + normTarget.slice(oldFullPath.length);
                 }
             } else if (child.type === "folder") {
                 updateLinksRecursively(child, visited);
@@ -692,7 +767,7 @@ export async function renameFSItem(parentPath, oldName, rawNewName) {
 
         let deleted = false;
         try {
-            deleted = delete parentNode[oldName];
+            deleted = delete parentNode[actualOldName];
         } catch (_) {
             deleted = false;
         }
@@ -707,7 +782,7 @@ export async function renameFSItem(parentPath, oldName, rawNewName) {
             } catch (rollbackErr) {
                 console.error(`[FS-Utils] ロールバックに失敗しました。実データは '${newFullPath}' に保全されています:`, rollbackErr);
             }
-            return { ok: false, error: `「${oldName}」は使用中または保護されているため名前を変更できません。` };
+            return { ok: false, error: `「${actualOldName}」は使用中または保護されているため名前を変更できません。` };
         }
 
         parentNode[newName] = clonedNode;
@@ -722,7 +797,7 @@ export async function renameFSItem(parentPath, oldName, rawNewName) {
     }
 
     window.dispatchEvent(new CustomEvent("fs-renamed", {
-        detail: { oldPath: oldFullPath, newPath: newFullPath, oldName, newName }
+        detail: { oldPath: oldFullPath, newPath: newFullPath, oldName: actualOldName, newName }
     }));
     window.dispatchEvent(new Event("fs-updated"));
     return { ok: true, newName };

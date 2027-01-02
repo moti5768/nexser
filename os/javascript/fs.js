@@ -5,7 +5,9 @@ import {
     dbGet,
     dbSet,
     saveNodeDiff,
-    LARGE_FILE_THRESHOLD
+    LARGE_FILE_THRESHOLD,
+    consumeDirtyJournalFlag,
+    findAndPurgeOrphanFiles
 } from "./fs-db.js";
 import { normalizePath, isChildNodeObject } from "./fs-utils.js";
 
@@ -71,27 +73,31 @@ export function runWithFSOwner(pid, fn) {
     }
 }
 
+function toLockKey(path) {
+    return normalizePath(path).replace(/\/+$/, "").toLowerCase();
+}
+
 export function lockFile(path, mode = "exclusive", pid = "system") {
     if (fsReadOnlyMode) return false;
-    const normPath = normalizePath(path);
+    const lockKey = toLockKey(path);
     const ownerPid = String(pid);
-    const current = fileLocks.get(normPath);
+    const current = fileLocks.get(lockKey);
 
     if (current && current.mode === "exclusive") {
         // 同一プロセスによる再ロックは許可
         if (current.pid === ownerPid) return true;
-        console.warn(`[FS Lock] 共有違反: ${normPath} はすでにロックされています (PID: ${current.pid})。`);
+        console.warn(`[FS Lock] 共有違反: ${lockKey} はすでにロックされています (PID: ${current.pid})。`);
         return false;
     }
-    fileLocks.set(normPath, { mode, pid: ownerPid });
+    fileLocks.set(lockKey, { mode, pid: ownerPid });
     return true;
 }
 
 export function unlockFile(path, pid = "system") {
-    const normPath = normalizePath(path);
-    const current = fileLocks.get(normPath);
+    const lockKey = toLockKey(path);
+    const current = fileLocks.get(lockKey);
     if (current && current.pid === String(pid)) {
-        fileLocks.delete(normPath);
+        fileLocks.delete(lockKey);
         return true;
     }
     return false;
@@ -108,7 +114,7 @@ export function unlockFilesByPid(pid) {
 }
 
 export function unlockFilesByPath(pathPrefix) {
-    const normPrefix = normalizePath(pathPrefix);
+    const normPrefix = toLockKey(pathPrefix);
     for (const [path] of fileLocks.entries()) {
         if (path === normPrefix || path.startsWith(normPrefix + "/")) {
             fileLocks.delete(path);
@@ -119,13 +125,12 @@ export function unlockFilesByPath(pathPrefix) {
 
 // 自身または上位（祖先）パスに他プロセスの排他ロックがあるか判定（親フォルダーへの新規追加・並び替え用）
 function isSelfOrAncestorLocked(targetPath, ownerPid = null) {
-    const norm = normalizePath(targetPath).replace(/\/+$/, "");
+    const norm = toLockKey(targetPath);
     const ownerStr = ownerPid !== null && ownerPid !== undefined ? String(ownerPid) : null;
     for (const [lockedPath, info] of fileLocks.entries()) {
         if (info.mode !== "exclusive") continue;
         if (ownerStr !== null && info.pid === ownerStr) continue;
-        const cleanLocked = lockedPath.replace(/\/+$/, "");
-        if (norm === cleanLocked || norm.startsWith(cleanLocked + "/")) {
+        if (norm === lockedPath || norm.startsWith(lockedPath + "/")) {
             return info;
         }
     }
@@ -134,16 +139,15 @@ function isSelfOrAncestorLocked(targetPath, ownerPid = null) {
 
 // 自身・祖先・または配下（子孫）に他プロセスの排他ロックがあるか判定（削除・リネーム・上書き用）
 function hasExclusiveLockOnOrAbove(targetPath, ownerPid = null) {
-    const norm = normalizePath(targetPath).replace(/\/+$/, "");
+    const norm = toLockKey(targetPath);
     const ownerStr = ownerPid !== null && ownerPid !== undefined ? String(ownerPid) : null;
     for (const [lockedPath, info] of fileLocks.entries()) {
         if (info.mode !== "exclusive") continue;
         if (ownerStr !== null && info.pid === ownerStr) continue;
-        const cleanLocked = lockedPath.replace(/\/+$/, "");
         if (
-            norm === cleanLocked ||
-            norm.startsWith(cleanLocked + "/") ||
-            cleanLocked.startsWith(norm + "/")
+            norm === lockedPath ||
+            norm.startsWith(lockedPath + "/") ||
+            lockedPath.startsWith(norm + "/")
         ) {
             return info;
         }
@@ -865,6 +869,11 @@ export async function initFS(progressCallback = () => { }) {
         isSaving = true;
         let needsPostSyncSave = false;
 
+        if (consumeDirtyJournalFlag()) {
+            console.warn("[FS] 前回セッションの未完了ジャーナルを検知しました。起動後に全体整合性を自動修復します。");
+            needsPostSyncSave = true;
+        }
+
         try {
             if (localStorage.getItem("OS_EMERGENCY_BACKUP") === "dirty") {
                 console.warn("[FS] 前回セッションの未完了保存フラグを検知しました。起動後に整合性を同期します。");
@@ -895,7 +904,9 @@ export async function initFS(progressCallback = () => { }) {
                 localStorage.setItem("nexser_installed", "true");
             } else {
                 localStorage.setItem("nexser_installed", "true");
-                needsPostSyncSave = deepSync(FS, saved, FACTORY_FS, "", new WeakSet());
+                if (deepSync(FS, saved, FACTORY_FS, "", new WeakSet())) {
+                    needsPostSyncSave = true;
+                }
                 if (DEBUG_FS) console.log("[FS] System synchronized successfully.");
             }
         } catch (e) {
@@ -926,9 +937,14 @@ export async function diagnoseAndCleanFS(executeRepair = false, { cleanTrash = e
     const report = {
         garbageItems: 0,
         garbageNames: [],
+        orphanFiles: 0,
         corruptionDetected: false,
         logs: []
     };
+
+    if (!isInitializing && !fsReadOnlyMode) {
+        await waitForSaveCompletion().catch(() => { });
+    }
 
     const { deleteFileContentRecursive, getFileContent } = await import("./fs-db.js");
 
@@ -1007,7 +1023,9 @@ export async function diagnoseAndCleanFS(executeRepair = false, { cleanTrash = e
         }
     });
 
-    // 3. kv（仮想FS）と files（外部大容量実データ）のリンク切れ突合検査
+    // 3. kv（仮想FS）と files（外部大容量実データ）のリンク切れ・破損チャンク突合検査
+    const validExternalPaths = new Set();
+
     const verifyExternalDataLinks = async (node, currentPath, visited = new WeakSet()) => {
         if (!node || typeof node !== "object" || visited.has(node)) return;
         visited.add(node);
@@ -1023,14 +1041,26 @@ export async function diagnoseAndCleanFS(executeRepair = false, { cleanTrash = e
                 if (child.type === "folder") {
                     await verifyExternalDataLinks(child, childPath, visited);
                 } else if ((child.type === "file" || child.type === "app") && child.content === "__EXTERNAL_DATA__") {
-                    const externalContent = await getFileContent(childPath);
-                    if (externalContent === null || externalContent === undefined) {
+                    let externalContent = null;
+                    let readFault = null;
+                    try {
+                        externalContent = await getFileContent(childPath);
+                    } catch (chunkErr) {
+                        readFault = chunkErr;
+                    }
+
+                    if (readFault || externalContent === null || externalContent === undefined) {
                         report.corruptionDetected = true;
-                        report.logs.push(`【警告】データリンク切れ: '${childPath}' の外部実データがストレージ上に存在しません。`);
+                        report.logs.push(
+                            readFault
+                                ? `【警告】データ破損: '${childPath}' の分割チャンクが欠損しています (${readFault.message})。`
+                                : `【警告】データリンク切れ: '${childPath}' の外部実データがストレージ上に存在しません。`
+                        );
 
                         if (executeRepair) {
                             needsRepair = true;
                             unlockFilesByPath(childPath);
+                            await deleteFileContentRecursive(childPath).catch(() => { });
                             setBulkUpdating(true);
                             try {
                                 child.content = "";
@@ -1041,6 +1071,8 @@ export async function diagnoseAndCleanFS(executeRepair = false, { cleanTrash = e
                             }
                             report.logs.push(`[修復] '${childPath}' を空の有効ファイルとして復旧しました。`);
                         }
+                    } else {
+                        validExternalPaths.add(childPath);
                     }
                 }
             }
@@ -1056,6 +1088,24 @@ export async function diagnoseAndCleanFS(executeRepair = false, { cleanTrash = e
     if (executeRepair && (needsRepair || needsFullSyncSave || dirtyNodePaths.size > 0 || deletedNodePaths.size > 0)) {
         await forceSave();
         window.dispatchEvent(new Event("fs-updated"));
+    }
+
+    // 4. files ストア内の未参照（孤立）データ・孤立チャンク検査とパージ
+    if (FS["C:"]) {
+        try {
+            const orphanRes = await findAndPurgeOrphanFiles(validExternalPaths, executeRepair && !fsReadOnlyMode);
+            report.orphanFiles = orphanRes.orphanCount;
+            if (orphanRes.orphanCount > 0) {
+                if (executeRepair && orphanRes.purgedCount > 0) {
+                    report.logs.push(`[清掃] 参照されていない孤立ストレージデータ ${orphanRes.purgedCount} 件を解放しました。`);
+                } else {
+                    report.garbageItems += orphanRes.orphanCount;
+                    report.logs.push(`参照されていない孤立ストレージデータが ${orphanRes.orphanCount} 件残っています。`);
+                }
+            }
+        } catch (orphanErr) {
+            console.warn("[FS] Orphan storage check failed:", orphanErr);
+        }
     }
 
     return report;

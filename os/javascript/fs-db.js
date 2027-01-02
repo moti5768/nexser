@@ -10,11 +10,18 @@ export const LARGE_FILE_THRESHOLD = 100 * 1024; // 100KB以上を外部保存
 const CHUNK_SIZE = 10 * 1024 * 1024;            // 10MBごとに分割
 
 let isStorageHalted = false;
+let dirtyJournalDetected = false;
+
 export function setStorageHalted(flag) {
     isStorageHalted = Boolean(flag);
 }
 export function getStorageHalted() {
     return isStorageHalted;
+}
+export function consumeDirtyJournalFlag() {
+    const detected = dirtyJournalDetected;
+    dirtyJournalDetected = false;
+    return detected;
 }
 
 let saveChain = Promise.resolve();
@@ -311,6 +318,9 @@ export async function moveFileContent(oldPath, newPath) {
  * 指定パスおよび関連するチャンクデータを完全に削除する
  */
 export async function deleteFileContentRecursive(path) {
+    if (isStorageHalted) {
+        throw new Error("FS_STORAGE_HALTED: ストレージ書き込みはカーネルにより停止されています。");
+    }
     const db = await openDB();
     return new Promise((resolve, reject) => {
         const tx = db.transaction([STORE_FILES], "readwrite");
@@ -580,7 +590,8 @@ export async function loadFS() {
     try {
         const journal = await dbGet("fs_journal", STORE_KV);
         if (journal) {
-            console.warn("[FS-DB] Recovery: Uncommitted journal detected from previous session. Performing integrity check.");
+            dirtyJournalDetected = true;
+            console.warn("[FS-DB] Recovery: Uncommitted journal detected from previous session. Scheduling full sync recovery.");
             await dbDelete("fs_journal", STORE_KV);
         }
 
@@ -740,4 +751,65 @@ export async function fastCheckAutoBoot() {
     } catch {
         return null;
     }
+}
+
+/**
+ * files ストア内の未参照（孤立）キー・孤立チャンクを検出し、必要に応じて安全にパージする
+ */
+export async function findAndPurgeOrphanFiles(validExternalPaths, executePurge = false) {
+    const validSet = validExternalPaths instanceof Set ? validExternalPaths : new Set(validExternalPaths || []);
+
+    const scanOrphans = async () => {
+        const db = await openDB();
+        const allKeys = await new Promise((resolve, reject) => {
+            const tx = db.transaction([STORE_FILES], "readonly");
+            const req = tx.objectStore(STORE_FILES).getAllKeys();
+            req.onsuccess = () => resolve(req.result || []);
+            tx.onerror = () => reject(tx.error || new Error("Failed to list file keys"));
+            tx.onabort = () => reject(tx.error || new Error("File key scan aborted"));
+        });
+
+        const orphanKeys = [];
+        for (const key of allKeys) {
+            if (typeof key !== "string") continue;
+            const chunkIdx = key.indexOf("/__chunk_");
+            const basePath = chunkIdx !== -1 ? key.substring(0, chunkIdx) : key;
+            if (!validSet.has(basePath)) {
+                orphanKeys.push(key);
+            }
+        }
+        return orphanKeys;
+    };
+
+    if (!executePurge) {
+        const orphanKeys = await scanOrphans();
+        return { orphanCount: orphanKeys.length, purgedCount: 0, orphanKeys };
+    }
+
+    return enqueueSave(async () => {
+        const orphanKeys = await scanOrphans();
+        if (orphanKeys.length === 0) {
+            return { orphanCount: 0, purgedCount: 0, orphanKeys: [] };
+        }
+
+        const db = await openDB();
+        await new Promise((resolve, reject) => {
+            const tx = db.transaction([STORE_FILES], "readwrite");
+            const store = tx.objectStore(STORE_FILES);
+            tx.oncomplete = () => resolve();
+            tx.onerror = (e) => reject(tx.error || e?.target?.error || new Error("Orphan purge transaction error"));
+            tx.onabort = (e) => reject(tx.error || e?.target?.error || new Error("Orphan purge transaction aborted"));
+
+            try {
+                for (const key of orphanKeys) {
+                    store.delete(key);
+                }
+            } catch (err) {
+                try { tx.abort(); } catch (_) { }
+                reject(err);
+            }
+        });
+
+        return { orphanCount: orphanKeys.length, purgedCount: orphanKeys.length, orphanKeys };
+    });
 }

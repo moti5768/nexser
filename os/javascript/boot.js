@@ -29,6 +29,7 @@ let cwd = 'C:/';
 let history = [];
 let hIndex = 0;
 let isSystemVerified = false;
+let isCliHalted = false;
 
 // ===== Utility Functions =====
 let isScrolling = false;
@@ -1621,12 +1622,67 @@ export async function bootOS() {
     }
 }
 
+// ===== 単一インスタンス起動ロック（複数タブ同時書き込みによるDB破損防止） =====
+function acquireSingleInstanceLock() {
+    if (typeof navigator === "undefined" || !navigator.locks || typeof navigator.locks.request !== "function") {
+        return Promise.resolve(true);
+    }
+    return new Promise((resolve) => {
+        let settled = false;
+        navigator.locks.request("nexser_os_single_instance", { ifAvailable: true }, (lock) => {
+            if (!lock) {
+                if (!settled) {
+                    settled = true;
+                    resolve(false);
+                }
+                return;
+            }
+            if (!settled) {
+                settled = true;
+                resolve(true);
+            }
+            // タブが閉じられるかリロードされるまでロックを保持し続ける
+            return new Promise(() => { });
+        }).catch(() => {
+            if (!settled) {
+                settled = true;
+                resolve(true);
+            }
+        });
+    });
+}
+
 // ===== BIOS (ページロード時) =====
 (async function initBIOS() {
     // 1. BIOS起動メッセージ表示
     const lines = [document.title, "Copyright (C) 2026 Nexser Corp.", ""];
     for (const line of lines) {
         print(line);
+    }
+
+    // 1.5. 別タブでの二重起動を検知した場合はストレージ保護のためブートを遮断
+    const hasInstanceLock = await acquireSingleInstanceLock();
+    if (!hasInstanceLock) {
+        isCliHalted = true;
+        try {
+            const [{ setFSReadOnly }, { setStorageHalted }] = await Promise.all([
+                import('./fs.js'),
+                import('./fs-db.js')
+            ]);
+            setFSReadOnly(true);
+            setStorageHalted(true);
+        } catch (_) { }
+
+        print("[Protection] Nexser OS はすでに別のタブまたはウィンドウで実行中です。");
+        print("データ破損を防ぐため、このタブからの起動とストレージ書き込みを停止しました。");
+        print("元のタブを閉じてから、下のボタンで再試行してください。\n");
+
+        const retryBtn = document.createElement("button");
+        retryBtn.textContent = "再試行 (リロード)";
+        retryBtn.style.cssText = "margin-top:8px; padding:4px 12px; font-family:inherit; font-size:13px; cursor:pointer;";
+        retryBtn.addEventListener("click", () => location.reload());
+        screen?.appendChild(retryBtn);
+        return;
     }
 
     // 2. 全DBロード(initFS)より先に AUTOBOOT.CFG の1キーだけを最優先チェック
@@ -1684,8 +1740,6 @@ export async function bootOS() {
         prompt();
     }
 })();
-
-let isCliHalted = false;
 
 window.addEventListener('nexser-bsod', () => {
     isCliHalted = true;
