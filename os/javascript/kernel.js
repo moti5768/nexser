@@ -1471,9 +1471,9 @@ async function launchApp(item, path, options) {
     }
 
     const isExplorer = item.entry?.includes("explorer.js");
-    const explorerTargetKey = isExplorer ? normalizePath(options.path || "C:/Desktop") : null;
-    const uniqueKey = options.uniqueKey ?? (item.singleton ? path : null);
-    let existingWin = isExplorer ? explorerWindows.get(explorerTargetKey) : (uniqueKey ? processes.get(uniqueKey)?.window : null);
+    // Windows標準挙動：エクスプローラーは同じフォルダでも独立した複数ウィンドウで起動し、プロセスキー衝突を防ぐ
+    const uniqueKey = isExplorer ? null : (options.uniqueKey ?? (item.singleton ? path : null));
+    const existingWin = uniqueKey ? processes.get(uniqueKey)?.window : null;
 
     if (existingWin && document.body.contains(existingWin)) {
         if (existingWin.dataset.minimized === "true") existingWin._taskbarBtn?.click();
@@ -1481,8 +1481,9 @@ async function launchApp(item, path, options) {
         return;
     }
 
-    if (isExplorer) explorerWindows.delete(explorerTargetKey);
-    if (uniqueKey) processes.delete(uniqueKey);
+    if (uniqueKey && processes.has(uniqueKey)) {
+        killProcess(uniqueKey);
+    }
 
     // ==========================================
     // 1. 変数とプロセス管理リソースコンテナの定義
@@ -1510,8 +1511,8 @@ async function launchApp(item, path, options) {
     const isFrameless = Boolean(item.frameless || pkgManifest?.frameless || options.frameless);
     const isShell = Boolean(item.shell || options.shell);
     const processPath = (isExplorer && options.path) ? normalizePath(options.path) : path;
-    const key = uniqueKey ?? `app:${processPath}:${Date.now()}`;
     const pid = pidCounter++;
+    const key = uniqueKey ?? (isExplorer ? `app:explorer:pid_${pid}` : `app:${processPath}:pid_${pid}`);
     const appSettingNamespace = basename(processPath).replace(/\.app$/i, "").toLowerCase();
 
     const ownedWindows = new Set();
@@ -2061,6 +2062,7 @@ async function launchApp(item, path, options) {
 
     const content = getWindowAPI()?.createWindow(displayName, {
         ...mergedWindowOptions,
+        ...(isExplorer ? { sizeKey: "Explorer" } : {}),
         mdi: resolvedMdiOption,
         node: options.originalNode || item,
         frameless: isFrameless,
@@ -2129,8 +2131,6 @@ async function launchApp(item, path, options) {
         const recentPath = options.path || processPath;
         addRecent({ type: recentType, path: recentPath });
     }
-
-    if (isExplorer) explorerWindows.set(explorerTargetKey, win);
 }
 
 /* --- 共通：プロセスDOM離脱監視（windowDestroyed購読＋直下のみ監視で内部DOM更新負荷をゼロ化） --- */
@@ -2271,9 +2271,11 @@ export function getProcessList() {
 /* =========================
    killProcess（完全安全・ロック自動解放版）
 ========================= */
-export function killProcess(key) {
+export function killProcess(key, expectedWin = null) {
     const proc = processes.get(key);
     if (!proc) return false;
+    // 別ウィンドウから同名キー経由で誤爆終了されるのを防止
+    if (expectedWin && proc.window && proc.window !== expectedWin) return false;
 
     const pid = proc.pid;
     const procName = basename(proc.path);
@@ -2808,30 +2810,16 @@ if (typeof window !== "undefined") {
     });
 }
 
-// Explorer 内のフォルダ移動を explorerWindows と processes へ同期
+// Explorer 内のフォルダ移動を該当プロセスのみへ同期（他ウィンドウへ干渉させない）
 if (typeof window !== "undefined") {
     window.addEventListener("explorer-path-changed", (e) => {
-        const { processKey, oldPath, newPath } = e.detail || {};
+        const { processKey, newPath } = e.detail || {};
         if (!processKey || !newPath) return;
 
         const proc = processes.get(processKey);
         if (!proc || !proc.window || !document.body.contains(proc.window)) return;
 
-        const normOld = oldPath ? normalizePath(oldPath) : null;
         const normNew = normalizePath(newPath);
-
-        if (normOld && explorerWindows.get(normOld) === proc.window) {
-            explorerWindows.delete(normOld);
-        } else {
-            for (const [k, w] of explorerWindows.entries()) {
-                if (w === proc.window) {
-                    explorerWindows.delete(k);
-                    break;
-                }
-            }
-        }
-        explorerWindows.set(normNew, proc.window);
-
         proc.path = normNew;
         if (proc.options && typeof proc.options === "object") {
             proc.options.path = normNew;

@@ -533,6 +533,10 @@ export default async function Explorer(root, options = {}) {
     const isAlive = () => !isDisposed && Boolean(win?.isConnected) && !isKernelHaltedOrLoggingOff();
 
     let currentPath = (options.path || "C:/Desktop").replace(/\/+$/, "") || "C:";
+    const initialFolderNode = resolveFS(currentPath);
+    if (!initialFolderNode || initialFolderNode.type !== "folder") {
+        currentPath = "C:/Desktop";
+    }
     let historyStack = [];
     let forwardStack = [];
 
@@ -3360,15 +3364,18 @@ export default async function Explorer(root, options = {}) {
             applyIconToElement(windowIcon, iconChar, "16px");
         }
 
-        if (taskBtn) {
-            const iconSpan = taskBtn.querySelector(".taskbar-icon");
-            const textSpan = taskBtn.querySelector(".taskbar-text");
+        const currentTaskBtn = win._taskbarBtn || taskBtn;
+        if (currentTaskBtn && currentTaskBtn.isConnected) {
+            const iconSpan = currentTaskBtn.querySelector(".taskbar-icon");
+            const textSpan = currentTaskBtn.querySelector(".taskbar-text");
 
             if (iconSpan) applyIconToElement(iconSpan, iconChar, "16px");
             if (textSpan) textSpan.textContent = name;
-            taskBtn.dataset.title = name;
+            currentTaskBtn.dataset.title = name;
+            currentTaskBtn.dataset.tooltip = name;
         }
 
+        win.dataset.baseTitle = name;
         win.dataset.title = name;
 
         if (pathLabel) {

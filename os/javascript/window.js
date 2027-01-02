@@ -15,8 +15,149 @@ let windowIdCounter = 0;
 const windowSizeCache = new Map();
 /* ===== ウィンドウの斜め配置（カスケード）設定 ===== */
 let windowCascadeCount = 0;
-const CASCADE_STEP = 28;         // ずらすピクセル幅
-const MAX_CASCADE_OFFSET = 350;  // 画面端（最大オフセット）に達したら折り返す限界値
+const CASCADE_STEP = 30; // タイトルバー(24px)＋枠・影を含めて背面タイトルバーが綺麗に見える段差幅
+
+function getWorkArea() {
+    const desktop = document.getElementById("desktop");
+    const desktopRect = desktop
+        ? desktop.getBoundingClientRect()
+        : { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
+
+    let left = 0;
+    let top = 0;
+    let width = desktopRect.width;
+    let height = desktopRect.height;
+
+    const taskbar = document.getElementById("taskbar");
+    if (taskbar) {
+        const isWindowMode = taskbar.closest(".window") !== null || taskbar.dataset.windowMode === "true";
+        if (!isWindowMode) {
+            const tbRect = taskbar.getBoundingClientRect();
+            const style = window.getComputedStyle(taskbar);
+            const matrix = new WebKitCSSMatrix(style.transform);
+            const translateY = matrix.m42;
+            const translateX = matrix.m41;
+
+            if (tbRect.top <= 0 && tbRect.height < tbRect.width) {
+                const visibleH = Math.max(0, taskbar.offsetHeight - Math.abs(translateY));
+                top = visibleH;
+                height -= visibleH;
+            } else if (tbRect.bottom >= window.innerHeight && tbRect.height < tbRect.width) {
+                const visibleH = Math.max(0, taskbar.offsetHeight - Math.abs(translateY));
+                height -= visibleH;
+            } else if (tbRect.left <= 0 && tbRect.width < tbRect.height) {
+                const visibleW = Math.max(0, taskbar.offsetWidth - Math.abs(translateX));
+                left = visibleW;
+                width -= visibleW;
+            } else if (tbRect.right >= window.innerWidth && tbRect.width < tbRect.height) {
+                const visibleW = Math.max(0, taskbar.offsetWidth - Math.abs(translateX));
+                width -= visibleW;
+            }
+        }
+    }
+
+    width = Math.max(200, Math.round(width));
+    height = Math.max(110, Math.round(height));
+    return { left, top, width, height, right: left + width, bottom: top + height };
+}
+
+function getVisibleNormalWindows(excludeWin = null) {
+    return Array.from(document.querySelectorAll(".window")).filter(el =>
+        el !== excludeWin &&
+        !el._modal &&
+        !el.classList.contains("frameless-window") &&
+        !el.classList.contains("ime-toolbar-window") &&
+        el.dataset.title !== "Taskbar" &&
+        el.dataset.minimized !== "true" &&
+        el.style.visibility !== "hidden"
+    );
+}
+
+function resolveWindowsCascadePosition(win, winW, winH, sizeKey, savedSize = null) {
+    const work = getWorkArea();
+    const maxX = Math.max(work.left, work.right - winW);
+    const maxY = Math.max(work.top, work.bottom - winH);
+
+    const visibleWins = getVisibleNormalWindows(win);
+    const nonMaxWins = visibleWins.filter(el => !el.classList.contains("maximized"));
+
+    // 通常ウィンドウがすべて閉じられていればカスケード位置を先頭へリセット
+    if (visibleWins.length === 0) {
+        windowCascadeCount = 0;
+    }
+
+    // 同じアプリ(sizeKey)の非最大化ウィンドウが開いている場合は、最前面の右下(+CASCADE_STEP)から連続カスケード
+    const sameKeyWins = sizeKey
+        ? nonMaxWins
+            .filter(el => el.dataset.sizeKey === sizeKey)
+            .sort((a, b) => (parseInt(b.style.zIndex, 10) || 0) - (parseInt(a.style.zIndex, 10) || 0))
+        : [];
+
+    let nextX;
+    let nextY;
+
+    if (sameKeyWins.length > 0) {
+        const anchor = sameKeyWins[0];
+        const anchorX = parseFloat(anchor.style.left) || work.left;
+        const anchorY = parseFloat(anchor.style.top) || work.top;
+        nextX = anchorX + CASCADE_STEP;
+        nextY = anchorY + CASCADE_STEP;
+    } else if (savedSize && savedSize.x !== undefined && savedSize.y !== undefined) {
+        // 1つ目の起動時は保存座標をワークエリア内に収めて復元
+        nextX = Math.max(work.left, Math.min(savedSize.x, maxX));
+        nextY = Math.max(work.top, Math.min(savedSize.y, maxY));
+    } else {
+        // 初回起動はワークエリア左上基準で階段配置（ウィンドウ実サイズで折り返し計算）
+        const originX = Math.min(work.left + CASCADE_STEP, maxX);
+        const originY = Math.min(work.top + CASCADE_STEP, maxY);
+        const maxSteps = Math.max(
+            1,
+            Math.floor(Math.min(maxX - originX, maxY - originY) / CASCADE_STEP) + 1
+        );
+        const idx = windowCascadeCount++;
+        const stepInCol = idx % maxSteps;
+        const colShift = (Math.floor(idx / maxSteps) % 4) * CASCADE_STEP;
+        nextX = originX + colShift + stepInCol * CASCADE_STEP;
+        nextY = originY + stepInCol * CASCADE_STEP;
+    }
+
+    // ワークエリアの下端・右端をはみ出す場合は上端・左端へ折り返す
+    if (nextX > maxX) {
+        nextX = work.left;
+        nextY = work.top;
+    } else if (nextY > maxY) {
+        nextY = work.top;
+    }
+
+    // 他の可視ウィンドウと完全に重なる場合は斜め右下へずらし、端に達したら上端へ折り返して列をずらす
+    let wrapCol = 1;
+    for (let attempt = 0; attempt < 24; attempt++) {
+        const overlaps = nonMaxWins.some(el => {
+            const ex = parseFloat(el.style.left) || 0;
+            const ey = parseFloat(el.style.top) || 0;
+            return Math.abs(ex - nextX) < 10 && Math.abs(ey - nextY) < 10;
+        });
+        if (!overlaps) break;
+
+        nextX += CASCADE_STEP;
+        nextY += CASCADE_STEP;
+
+        if (nextY > maxY || nextX > maxX) {
+            nextY = work.top;
+            nextX = work.left + (wrapCol * CASCADE_STEP);
+            wrapCol++;
+            if (nextX > maxX) {
+                nextX = work.left;
+                wrapCol = 1;
+            }
+        }
+    }
+
+    return {
+        x: Math.round(Math.max(work.left, Math.min(nextX, maxX))),
+        y: Math.round(Math.max(work.top, Math.min(nextY, maxY)))
+    };
+}
 /* ===== Animation Settings ===== */
 export const WINDOW_ANIMATION_DURATION = 250;
 export let ENABLE_WINDOW_ANIMATION = true;
@@ -233,20 +374,36 @@ export function createWindow(title, options = {}) {
         w.style.setProperty("pointer-events", "none", "important");
     }
 
-    // ▼ 改善後：斜め配置 ＆ 端に達したときの折り返しロジック
-    if (windowCascadeCount * CASCADE_STEP > MAX_CASCADE_OFFSET) {
-        windowCascadeCount = 0;
-    }
-    const defaultOffset = windowCascadeCount++ * CASCADE_STEP;
+    const sizeKey = options.sizeKey || options.processKey || title;
+    w.dataset.sizeKey = sizeKey;
+    const hasExplicitPosition = options.left !== undefined || options.top !== undefined;
 
-    w.style.left = options.left || `${100 + defaultOffset}px`;
-    w.style.top = options.top || `${100 + defaultOffset}px`;
     if (isFrameless) {
         w.style.width = options.width || "auto";
         w.style.height = options.height || "auto";
+        w.style.left = options.left || "0px";
+        w.style.top = options.top || "0px";
     } else {
-        w.style.width = options.width || "650px";
-        w.style.height = options.height || "350px";
+        const work = getWorkArea();
+        const initW = Math.min(parseInt(options.width, 10) || 650, work.width);
+        const initH = Math.min(parseInt(options.height, 10) || 350, work.height);
+        w.style.width = options.width || `${initW}px`;
+        w.style.height = options.height || `${initH}px`;
+
+        if (hasExplicitPosition || w._modal) {
+            w.style.left = options.left || `${work.left + CASCADE_STEP}px`;
+            w.style.top = options.top || `${work.top + CASCADE_STEP}px`;
+        } else {
+            const cachedSize = !options.skipSave ? windowSizeCache.get(sizeKey) : null;
+            const targetW = cachedSize?.w ? Math.min(cachedSize.w, work.width) : initW;
+            const targetH = cachedSize?.h ? Math.min(cachedSize.h, work.height) : initH;
+            if (cachedSize?.w) w.style.width = `${targetW}px`;
+            if (cachedSize?.h) w.style.height = `${targetH}px`;
+
+            const pos = resolveWindowsCascadePosition(w, targetW, targetH, sizeKey, cachedSize);
+            w.style.left = `${pos.x}px`;
+            w.style.top = `${pos.y}px`;
+        }
     }
     bringToFront(w);
 
@@ -334,41 +491,29 @@ ${!options.hideStatus ? `
     w._applyRealIcon();
     emit("windowCreated", { windowId, title, element: w, options });
 
-    /* ===== サイズ復元（メモリキャッシュから即時適用 ＆ 一意なキー化） ===== */
-    const sizeKey = options.sizeKey || options.processKey || title;
-
+    /* ===== サイズ復元（初回DBロード時のみ非同期適用・キャッシュ済みは生成時に適用済み） ===== */
     w._abortController = abortController;
-    const applyClampedBounds = (size) => {
-        const maxW = Math.max(200, window.innerWidth);
-        const maxH = Math.max(110, window.innerHeight);
-        if (size.w) w.style.width = Math.min(size.w, maxW) + "px";
-        if (size.h) w.style.height = Math.min(size.h, maxH) + "px";
-        if (size.x !== undefined) {
-            const clampedX = Math.max(0, Math.min(size.x, Math.max(0, window.innerWidth - 80)));
-            w.style.left = clampedX + "px";
-        }
-        if (size.y !== undefined) {
-            const clampedY = Math.max(0, Math.min(size.y, Math.max(0, window.innerHeight - 40)));
-            w.style.top = clampedY + "px";
-        }
-    };
+    const cachedSize = !options.skipSave ? windowSizeCache.get(sizeKey) : null;
 
-    // 1. まずメモリキャッシュから即座に（同期的に）サイズを適用（タイムラグなし）
-    const cachedSize = windowSizeCache.get(sizeKey);
-    if (cachedSize) {
-        applyClampedBounds(cachedSize);
+    if (!options.skipSave && !isFrameless && !w._modal && !hasExplicitPosition) {
+        loadWindowSize(sizeKey).then(size => {
+            if (!size) return;
+            windowSizeCache.set(sizeKey, size);
+            if (!cachedSize && w.isConnected && !w.classList.contains("maximized")) {
+                const work = getWorkArea();
+                const targetW = size.w ? Math.min(size.w, work.width) : (w.offsetWidth || 650);
+                const targetH = size.h ? Math.min(size.h, work.height) : (w.offsetHeight || 350);
+                w.style.width = `${targetW}px`;
+                w.style.height = `${targetH}px`;
+
+                const pos = resolveWindowsCascadePosition(w, targetW, targetH, sizeKey, size);
+                w.style.left = `${pos.x}px`;
+                w.style.top = `${pos.y}px`;
+            }
+        }).catch(err => {
+            console.warn(`Failed to load window size for key "${sizeKey}":`, err);
+        });
     }
-
-    // 2. バックグラウンド（または初回起動時）のためにDBからもロードしてキャッシュを初期化
-    loadWindowSize(sizeKey).then(size => {
-        if (!size) return;
-        windowSizeCache.set(sizeKey, size);
-        if (!cachedSize && w.isConnected) {
-            applyClampedBounds(size);
-        }
-    }).catch(err => {
-        console.warn(`Failed to load window size for key "${sizeKey}":`, err);
-    });
 
     /* ===== フォーカス & 復元 ===== */
 
@@ -652,22 +797,23 @@ ${!options.hideStatus ? `
 
         if (w._modalOverlay) w._modalOverlay.remove();
 
-        if (taskbarBtn) {
-            taskbarBtn._window = null;
-            if (taskbarBtn.isConnected) taskbarBtn.remove();
-            const idx = taskbarButtons.indexOf(taskbarBtn);
+        const activeTbBtn = taskbarBtn || w._taskbarBtn;
+        if (activeTbBtn) {
+            activeTbBtn._window = null;
+            if (activeTbBtn.isConnected) activeTbBtn.remove();
+            const idx = taskbarButtons.indexOf(activeTbBtn);
             if (idx !== -1) taskbarButtons.splice(idx, 1); // ゾンビボタンを完全に排除
             requestAnimationFrame(updateAllTaskbarButtonModes);
         }
+        taskbarBtn = null;
         w._taskbarBtn = null;
 
-        // 2. プロセス管理されている場合はカーネルに委譲、それ以外は直接削除
+        // 2. プロセス管理されている場合は対象ウィンドウ一致付きでカーネルへ委譲し、残留があれば必ず自身を削除
         if (w.dataset.processKey) {
-            killProcess(w.dataset.processKey);
-        } else {
-            if (w.isConnected) {
-                w.remove();
-            }
+            killProcess(w.dataset.processKey, w);
+        }
+        if (w.isConnected) {
+            w.remove();
         }
         if (!w._destroyEventEmitted) {
             w._destroyEventEmitted = true;
@@ -1410,6 +1556,7 @@ ${!options.hideStatus ? `
 
 export function resetWindowIdCounter() {
     windowIdCounter = 0;
+    windowCascadeCount = 0;
 }
 
 /* ===== ウィンドウ前面化 ===== */
@@ -1652,11 +1799,29 @@ export function showModalWindow(title, message, options = {}) {
     const winWidth = options.width || 340;
     const winHeight = options.height || 160;
 
-    // ★ 変更点: options.cascade が true の場合は中央配置オプションをバイパスし、
-    // createWindow 側のカスケード（斜め配置）位置を活かす
-    const positionOpts = options.cascade === true
-        ? { width: winWidth + "px", height: winHeight + "px" }
-        : centerWindowOptions(winWidth, winHeight, parentWin);
+    // ★ 変更点: options.cascade が true の場合は通常ウィンドウ用カウンタと干渉させず、ワークエリア基準で階段配置する
+    let positionOpts;
+    if (options.cascade === true) {
+        const work = getWorkArea();
+        const maxLeft = Math.max(work.left, work.right - winWidth);
+        const maxTop = Math.max(work.top, work.bottom - winHeight);
+        const originX = Math.min(work.left + CASCADE_STEP, maxLeft);
+        const originY = Math.min(work.top + CASCADE_STEP, maxTop);
+        const maxSteps = Math.max(
+            1,
+            Math.floor(Math.min(maxLeft - originX, maxTop - originY) / CASCADE_STEP) + 1
+        );
+        const stepInCol = activeModalCount % maxSteps;
+        const colShift = (Math.floor(activeModalCount / maxSteps) % 4) * CASCADE_STEP;
+        positionOpts = {
+            width: winWidth + "px",
+            height: winHeight + "px",
+            left: `${Math.round(Math.min(maxLeft, originX + colShift + stepInCol * CASCADE_STEP))}px`,
+            top: `${Math.round(Math.min(maxTop, originY + stepInCol * CASCADE_STEP))}px`
+        };
+    } else {
+        positionOpts = centerWindowOptions(winWidth, winHeight, parentWin);
+    }
 
     if (options.cascade !== true && stackOffset > 0) {
         positionOpts.left = `${parseFloat(positionOpts.left) + stackOffset}px`;
@@ -2394,8 +2559,9 @@ export function installWindowContextMenu(w) {
     const maxBtn = w.querySelector(".max-btn");
     const closeBtn = w.querySelector(".close-btn");
 
-    // タイトルバー右クリック
-    if (titleBar) {
+    // タイトルバー右クリック（二重登録防止）
+    if (titleBar && !titleBar._winCtxInstalled) {
+        titleBar._winCtxInstalled = true;
         attachContextMenu(titleBar, () => {
             // ★ メニューが開かれるたびに最新の状態を再評価する
             const minDisabled = minBtn && minBtn.classList.contains("pointer_none");
@@ -2422,8 +2588,9 @@ export function installWindowContextMenu(w) {
         });
     }
 
-    // タスクバー右クリック
-    if (taskbarBtn) {
+    // タスクバー右クリック（二重登録防止）
+    if (taskbarBtn && !taskbarBtn._winCtxInstalled) {
+        taskbarBtn._winCtxInstalled = true;
         taskbarBtn.addEventListener("contextmenu", (e) => {
             e.stopPropagation();
         });
@@ -3018,8 +3185,15 @@ export function enableMDI(parentTarget, options = {}) {
 
     const cascade = () => {
         exitMaximizedModeForArrange();
-        const list = getRestorableChildren();
-        if (list.length === 0) return;
+        const restorable = getRestorableChildren();
+        if (restorable.length === 0) return;
+
+        // Windows標準順：背面から現在のzIndex順に並べ、アクティブ子ウィンドウを必ず一番手前（最後）へ配置
+        const ordered = [...restorable].sort((a, b) => {
+            if (a === activeChild) return 1;
+            if (b === activeChild) return -1;
+            return (parseInt(a.style.zIndex, 10) || 0) - (parseInt(b.style.zIndex, 10) || 0);
+        });
 
         const hasMin = getMinimizedChildren().length > 0;
         const availW = Math.max(220, clientEl.clientWidth);
@@ -3027,12 +3201,15 @@ export function enableMDI(parentTarget, options = {}) {
 
         const targetW = Math.max(200, Math.round(availW * 0.72));
         const targetH = Math.max(140, Math.round(availH * 0.72));
-        const maxSteps = Math.max(1, Math.floor(Math.min(availW - targetW, availH - targetH) / CHILD_CASCADE_STEP) + 1);
+        const maxLeft = Math.max(0, availW - targetW);
+        const maxTop = Math.max(0, availH - targetH);
+        const maxSteps = Math.max(1, Math.floor(Math.min(maxLeft, maxTop) / CHILD_CASCADE_STEP) + 1);
 
-        list.forEach((child, idx) => {
+        ordered.forEach((child, idx) => {
             const step = idx % maxSteps;
-            const left = step * CHILD_CASCADE_STEP;
-            const top = step * CHILD_CASCADE_STEP;
+            const colShift = (Math.floor(idx / maxSteps) % 4) * CHILD_CASCADE_STEP;
+            const left = Math.min(maxLeft, colShift + step * CHILD_CASCADE_STEP);
+            const top = Math.min(maxTop, step * CHILD_CASCADE_STEP);
             child.style.left = `${left}px`;
             child.style.top = `${top}px`;
             child.style.width = `${targetW}px`;
@@ -3211,6 +3388,9 @@ export function enableMDI(parentTarget, options = {}) {
         const defaultW = Math.min(460, Math.max(240, Math.round(clientW * 0.72)));
         const defaultH = Math.min(300, Math.max(160, Math.round(clientH * 0.72)));
 
+        if (children.filter(item => item.isConnected).length === 0) {
+            childCascadeCount = 0;
+        }
         const maxCascade = Math.max(24, Math.min(clientW - 180, clientH - 120, 220));
         if (childCascadeCount * CHILD_CASCADE_STEP > maxCascade) {
             childCascadeCount = 0;
