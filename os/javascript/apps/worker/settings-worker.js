@@ -9,6 +9,7 @@ function calculateItemSize(storeName, item) {
     if (storeName === "files") {
         if (item instanceof Blob) return item.size;
         if (item instanceof ArrayBuffer) return item.byteLength;
+        if (ArrayBuffer.isView(item)) return item.byteLength;
         if (typeof item === "string") return encoder.encode(item).length;
         // 分割チャンクのヘッダメタデータ（実データは __chunk_* 側で加算）
         if (typeof item === "object" && item.__IS_CHUNKED__) {
@@ -122,7 +123,8 @@ self.onmessage = async (e) => {
                         }
                     };
                     request.onerror = () => reject(request.error);
-                    tx.onabort = () => reject(new Error("Transaction aborted"));
+                    tx.onerror = () => reject(tx.error || new Error("Transaction error"));
+                    tx.onabort = () => reject(tx.error || new Error("Transaction aborted"));
                 });
 
                 sizes[storeName] = bytes;

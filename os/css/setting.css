@@ -15,90 +15,355 @@ body {
 }
 
 /* ===============================
-   Windows 95 Tabs Style
+   Windows 95 Tabs & Settings Layout
    =============================== */
 
-/* タブ専用レイアウト（contentは共通のまま） */
 .win95-tab-container {
     height: 100%;
     display: flex;
     flex-direction: column;
     min-height: 0;
+    background: #C3C7CB;
+    padding: 6px 6px 6px 6px;
+    box-sizing: border-box;
+    font-weight: normal;
+    font-size: 12px;
+    color: #000;
+}
+
+.win95-tab-container input[type="checkbox"] {
+    width: 15px;
+    height: 15px;
+    margin: 0;
+    flex-shrink: 0;
+    background: #fff;
+}
+
+.win95-tab-container input[type="checkbox"]::after {
+    font-size: 12px;
+}
+
+.win95-tab-container input[type="color"] {
+    width: 34px;
+    height: 22px;
+    padding: 1px;
+    background: #fff;
+    cursor: pointer;
+    box-sizing: border-box;
+}
+
+.win95-tab-container input[type="text"],
+.win95-tab-container input[type="number"],
+.win95-tab-container select {
+    height: 23px;
+    padding: 1px 5px;
+    font-size: 12px;
+    box-sizing: border-box;
+    background: #fff;
+    color: #000;
+}
+
+.win95-tab-container button {
+    font-size: 12px;
+    padding: 3px 10px;
+    cursor: pointer;
+    line-height: 1.2;
 }
 
 .win95-tabs {
     display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
     gap: 2px;
-    padding-left: 4px;
-    background: #C0C0C0;
+    padding: 0;
+    margin-bottom: -2px;
+    background: transparent;
     border: none;
     user-select: none;
     flex: 0 0 auto;
+    position: relative;
+    z-index: 2;
+    overflow: visible;
 }
 
 /* 共通タブ */
 .win95-tab {
     font-family: 'MS PGothic', 'MS Gothic', sans-serif;
     font-size: 12px;
+    font-weight: normal;
     line-height: 1;
-    padding: 4px 12px 3px;
-    background: #C0C0C0;
-
-    border-top: 1px solid #FFFFFF;
-    border-left: 1px solid #FFFFFF;
-    border-right: 1px solid #404040;
-    border-bottom: 1px solid #404040;
-
+    padding: 5px 11px 4px;
+    background: #C3C7CB;
+    color: #000;
+    border-top: 1.5px solid #FFFFFF;
+    border-left: 1.5px solid #FFFFFF;
+    border-right: 1.5px solid #404040;
+    border-bottom: none;
+    border-radius: 2px 2px 0 0;
+    box-shadow: inset -1px 0 0 #808080;
     cursor: pointer;
     outline: none;
     flex: 0 0 auto;
+    white-space: nowrap;
 }
 
-/* 非アクティブタブ（奥に沈む） */
+/* style.css の共通 button.pressed によるタブ崩れを防止 */
+.win95-tab.pressed {
+    border-top: 1.5px solid #FFFFFF;
+    border-left: 1.5px solid #FFFFFF;
+    border-right: 1.5px solid #404040;
+    border-bottom: none;
+    box-shadow: inset -1px 0 0 #808080;
+    transform: none;
+}
+
+/* 非アクティブタブ（ボディ上端の白線の上に乗る） */
 .win95-tab.inactive {
-    margin-top: 4px;
-    filter: brightness(0.97);
+    margin-top: 3px;
+    margin-bottom: 2px;
+    padding: 4px 11px 3px;
+    background: #B8BCC0;
 }
 
-/* アクティブタブ（手前に浮く） */
+/* アクティブタブ（ボディ上端の白線を完全に覆って一体化） */
 .win95-tab.active {
     position: relative;
-    top: 2px;
-    z-index: 2;
-    border-bottom: solid 4px #C0C0C0;
-    box-shadow: none;
+    z-index: 3;
+    margin-top: 0;
+    margin-bottom: 0;
+    padding: 5px 12px 6px;
+    background: #C3C7CB;
+    font-weight: bold;
+}
+
+/* 高DPI環境でも境目の白線が1pxも覗かないよう継ぎ目を同色で接続 */
+.win95-tab.active::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: -1px;
+    height: 3px;
+    background: #C3C7CB;
+    pointer-events: none;
 }
 
 /* タブボディ */
-
-#tab-body {
-    background: #C0C0C0;
-    padding: 8px;
-    overflow: auto;
-    border-top: 1px solid #FFFFFF;
-    border-left: 1px solid #FFFFFF;
-    border-right: 1px solid #404040;
-    border-bottom: 1px solid #404040;
-    flex: 1 1 auto;
-    min-height: 0;
-    /* overflow を正しく効かせる */
-}
-
+#tab-body,
 .win95-tab-body {
-    background: #C0C0C0;
-    padding: 8px;
-    overflow: auto;
-    border-top: 1px solid #FFFFFF;
-    border-left: 1px solid #FFFFFF;
-    border-right: 1px solid #404040;
-    border-bottom: 1px solid #404040;
+    position: relative;
+    z-index: 1;
+    background: #C3C7CB;
+    padding: 12px;
+    overflow-y: auto;
+    overflow-x: hidden;
+    border-top: 1.5px solid #FFFFFF;
+    border-left: 1.5px solid #FFFFFF;
+    border-right: 1.5px solid #404040;
+    border-bottom: 1.5px solid #404040;
+    box-shadow: inset -1px -1px 0 #808080;
     flex: 1 1 auto;
     min-height: 0;
-    /* overflow を正しく効かせる */
+    box-sizing: border-box;
 }
 
-/* table */
+.settings-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+}
 
+/* Win95 標準グループボックス */
+.settings-group {
+    position: relative;
+    padding: 14px 10px 10px;
+    margin-top: 6px;
+    border: 1px solid #ffffff;
+    box-shadow: -1px -1px 0 #808080, inset 1px 1px 0 #808080;
+    background: #C3C7CB;
+    box-sizing: border-box;
+}
+
+.settings-group-title {
+    position: absolute;
+    top: -8px;
+    left: 8px;
+    background: #C3C7CB;
+    padding: 0 5px;
+    font-size: 12px;
+    font-weight: bold;
+    color: #000;
+    line-height: 1.2;
+}
+
+.settings-group-body {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.settings-grid-2 {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 12px;
+}
+
+.settings-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.settings-field {
+    display: grid;
+    grid-template-columns: 118px 1fr;
+    align-items: center;
+    gap: 8px;
+}
+
+.settings-field-label {
+    font-size: 12px;
+    color: #111;
+}
+
+.settings-check-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    user-select: none;
+}
+
+.settings-muted {
+    font-size: 11px;
+    color: #444;
+    line-height: 1.4;
+}
+
+.settings-palette {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+}
+
+.settings-swatch {
+    width: 22px;
+    height: 22px;
+    padding: 0 !important;
+    flex-shrink: 0;
+}
+
+.settings-swatch-wide {
+    width: 44px;
+    height: 20px;
+    padding: 0 !important;
+    flex-shrink: 0;
+}
+
+/* Appearance ライブプレビュー（Win95 画面のプロパティ風） */
+.settings-appearance-preview {
+    position: relative;
+    height: 108px;
+    border: 2px solid;
+    border-color: #404040 #ffffff #ffffff #404040;
+    background-color: #52adad;
+    overflow: hidden;
+    user-select: none;
+}
+
+.settings-mini-win {
+    position: absolute;
+    background: #C3C7CB;
+    border: 1.5px solid;
+    border-color: #ffffff #404040 #404040 #ffffff;
+    box-shadow: 1px 1px 0 #000;
+    box-sizing: border-box;
+    display: flex;
+    flex-direction: column;
+}
+
+.settings-mini-win.inactive {
+    top: 10px;
+    left: 14px;
+    width: 175px;
+    height: 68px;
+    z-index: 1;
+}
+
+.settings-mini-win.active {
+    top: 28px;
+    left: 62px;
+    width: 190px;
+    height: 70px;
+    z-index: 2;
+}
+
+.settings-mini-titlebar {
+    height: 17px;
+    padding: 0 4px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    color: #fff;
+    font-size: 10px;
+    font-weight: bold;
+}
+
+.settings-mini-body {
+    flex: 1;
+    margin: 2px;
+    background: #fff;
+    border: 1px solid;
+    border-color: #808080 #fff #fff #808080;
+    padding: 4px 6px;
+    font-size: 10px;
+    color: #000;
+}
+
+/* Sound リスト行 */
+.settings-sound-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.settings-sound-row {
+    display: grid;
+    grid-template-columns: 112px 1fr 56px;
+    align-items: center;
+    gap: 6px;
+}
+
+/* System ストレージ概要（円グラフ＋使用量サマリーの横並び） */
+.settings-sysinfo-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    gap: 4px 12px;
+    font-size: 12px;
+}
+
+.settings-sysinfo-item {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 2px 0;
+    border-bottom: 1px dotted #9a9a9a;
+}
+
+.settings-storage-overview {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 12px;
+}
+
+.settings-danger-btn {
+    background: #993333 !important;
+    color: #ffffff !important;
+}
+
+/* table（既存互換） */
 tr {
     border: solid 1px gray;
 }

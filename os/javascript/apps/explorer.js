@@ -1,6 +1,9 @@
 // Explorer.js
 import {
     resolveFS,
+    resolveFSWithPath,
+    findChildKeyCaseInsensitive,
+    ensureDirectory,
     readFileContent,
     validateName,
     importFileSmart,
@@ -152,7 +155,12 @@ async function deleteFSItem(parentPath, itemName, rerender, dispatchEvent = true
 
     // --- 通常フォルダからゴミ箱への移動の場合 ---
     try {
-        const rawItem = parentNode[itemName];
+        const parentResolved = resolveFSWithPath(parentPath);
+        const canonicalParent = parentResolved
+            ? (parentResolved.canonicalPath.replace(/\/+$/, "") || "C:")
+            : parentPath.replace(/\\/g, "/").replace(/\/+$/, "");
+        const actualItemName = findChildKeyCaseInsensitive(parentNode, itemName, false) || itemName;
+        const rawItem = parentNode[actualItemName];
         if (!rawItem) return false;
 
         // システム保護アイテムは実データ退避前にブロック
@@ -164,19 +172,19 @@ async function deleteFSItem(parentPath, itemName, rerender, dispatchEvent = true
         if (!trashNode) return false;
 
         const targetItemData = cloneFSNode(rawItem);
-        targetItemData.originalPath = parentPath;
+        targetItemData.originalPath = canonicalParent;
 
-        let targetName = itemName;
-        if (trashNode[itemName]) {
+        let targetName = actualItemName;
+        if (findChildKeyCaseInsensitive(trashNode, actualItemName, false)) {
             let counter = 1;
-            const baseName = `${Date.now()}_${itemName}`;
+            const baseName = `${Date.now()}_${actualItemName}`;
             targetName = baseName;
-            while (trashNode[targetName]) {
+            while (findChildKeyCaseInsensitive(trashNode, targetName, false)) {
                 targetName = `${baseName}_${counter++}`;
             }
         }
 
-        const sourceFullPath = parentPath ? `${parentPath}/${itemName}` : itemName;
+        const sourceFullPath = canonicalParent ? `${canonicalParent}/${actualItemName}` : actualItemName;
         const trashFullPath = `C:/Trash/${targetName}`;
 
         if (targetItemData.type === "file" || targetItemData.type === "app") {
@@ -224,28 +232,28 @@ export async function restoreFSItem(itemName, rerender, dispatchEvent = true) {
     const item = trash[itemName];
     if (!item) return false;
 
-    // 1. 復元先のパスとノードを正規化して解決する（途中の親フォルダが消えている場合は自動再生成）
+    // 1. 復元先のパスとノードを大文字・小文字無視で実名解決する（途中の親フォルダが消えている場合は自動再生成）
     let destPath = item.originalPath
         ? item.originalPath.replace(/\\/g, "/").replace(/\/+$/, "")
         : "";
-    let destNode = destPath ? resolveFS(destPath) : null;
+    let destResolved = destPath ? resolveFSWithPath(destPath) : null;
+    let destNode = destResolved?.node || null;
 
-    if ((!destNode || destNode.type !== "folder") && destPath.startsWith("C:/")) {
-        const parts = destPath.split("/").filter(Boolean);
-        let cur = FS;
-        let canRecreate = true;
-        for (const part of parts) {
-            if (!cur[part]) {
-                cur[part] = { type: "folder", lastModified: Date.now() };
-            } else if (cur[part].type !== "folder") {
-                canRecreate = false;
-                break;
+    if ((!destNode || destNode.type !== "folder") && /^c:\//i.test(destPath)) {
+        try {
+            const recreated = ensureDirectory(destPath);
+            if (recreated && recreated.type === "folder") {
+                destResolved = resolveFSWithPath(destPath);
+                destNode = destResolved?.node || recreated;
             }
-            cur = cur[part];
+        } catch (dirErr) {
+            console.warn("[Explorer] 復元先フォルダの再生成に失敗しました:", dirErr);
+            destNode = null;
         }
-        if (canRecreate) {
-            destNode = cur;
-        }
+    }
+
+    if (destResolved && destNode?.type === "folder") {
+        destPath = destResolved.canonicalPath.replace(/\/+$/, "") || "C:";
     }
 
     // どうしても復元先を解決できない場合のみ Desktop を代替にする
@@ -533,8 +541,10 @@ export default async function Explorer(root, options = {}) {
     const isAlive = () => !isDisposed && Boolean(win?.isConnected) && !isKernelHaltedOrLoggingOff();
 
     let currentPath = (options.path || "C:/Desktop").replace(/\/+$/, "") || "C:";
-    const initialFolderNode = resolveFS(currentPath);
-    if (!initialFolderNode || initialFolderNode.type !== "folder") {
+    const initialResolved = resolveFSWithPath(currentPath);
+    if (initialResolved?.node?.type === "folder") {
+        currentPath = initialResolved.canonicalPath.replace(/\/+$/, "") || "C:";
+    } else {
         currentPath = "C:/Desktop";
     }
     let historyStack = [];
@@ -695,26 +705,25 @@ export default async function Explorer(root, options = {}) {
     };
 
     const navigateTo = (path, saveHistory = true) => {
-        if (path && path !== "" && path.endsWith("/")) {
-            path = path.replace(/\/+$/, "");
-        }
+        let nextPath = typeof path === "string" ? path.replace(/\\/g, "/").replace(/\/+$/, "") : "";
 
-        if (saveHistory && path === currentPath) return;
-
-        if (path !== "") {
-            const targetNode = resolveFS(path);
-            if (!targetNode || targetNode.type !== "folder") {
-                window.nexser?.windowAPI?.alertWindow(`指定されたパス「${path}」はフォルダではないか、存在しません。`, { title: "explorer", width: 350, height: 180 });
+        if (nextPath !== "") {
+            const resolved = resolveFSWithPath(nextPath);
+            if (!resolved?.node || resolved.node.type !== "folder") {
+                window.nexser?.windowAPI?.alertWindow(`指定されたパス「${nextPath}」はフォルダではないか、存在しません。`, { title: "explorer", width: 350, height: 180 });
                 return;
             }
+            nextPath = resolved.canonicalPath.replace(/\/+$/, "") || "C:";
         }
+
+        if (saveHistory && nextPath.toLowerCase() === currentPath.toLowerCase()) return;
 
         const prevPath = currentPath;
         if (saveHistory) {
             historyStack.push(currentPath);
             forwardStack = [];
         }
-        currentPath = path;
+        currentPath = nextPath;
         window.dispatchEvent(new CustomEvent("explorer-path-changed", {
             detail: {
                 processKey: win?.dataset?.processKey || null,
@@ -2282,7 +2291,8 @@ export default async function Explorer(root, options = {}) {
             listContainer._keydownBound = true;
         }
         requestAnimationFrame(() => {
-            updateTitle_explorer(path);
+            if (!isAlive() || mySeq !== renderSeq || activeSearchQuery) return;
+            updateTitle_explorer(currentPath);
         });
         renderSidebar();
     };
@@ -2294,8 +2304,11 @@ export default async function Explorer(root, options = {}) {
         if (!data || !assertWritableFS()) return false;
 
         const resolved = resolveLinkTarget(targetPath);
-        const effectiveTargetPath = (resolved.path || "").replace(/\\/g, "/").replace(/\/+$/, "");
-        const targetFolderNode = resolved.node;
+        const canonicalTarget = resolved.path ? resolveFSWithPath(resolved.path) : null;
+        const effectiveTargetPath = (canonicalTarget ? canonicalTarget.canonicalPath : (resolved.path || ""))
+            .replace(/\\/g, "/")
+            .replace(/\/+$/, "") || "C:";
+        const targetFolderNode = canonicalTarget?.node || resolved.node;
         if (!targetFolderNode || targetFolderNode.type !== "folder") return false;
 
         const isDroppingToTrash = isTrashPath(effectiveTargetPath);
@@ -2303,44 +2316,51 @@ export default async function Explorer(root, options = {}) {
 
         setBulkUpdating(true);
         let hasModified = false;
+        const blockedItems = [];
 
         try {
-            const processDropItem = async (sourceFullPath, sourceFolder, itemName) => {
-                const rawSourceItem = sourceFolder[itemName];
+            const processDropItem = async (sourceBasePath, sourceFolder, itemName) => {
+                const actualItemName = findChildKeyCaseInsensitive(sourceFolder, itemName, false);
+                if (!actualItemName) return;
+                const rawSourceItem = sourceFolder[actualItemName];
                 if (!rawSourceItem) return;
 
-                if (isDroppingToTrash && rawSourceItem.system === true) return;
+                const cleanSourceBase = sourceBasePath.replace(/\\/g, "/").replace(/\/+$/, "") || "C:";
+                const sourceFullPath = `${cleanSourceBase}/${actualItemName}`;
+
+                if (isDroppingToTrash && rawSourceItem.system === true) {
+                    blockedItems.push(actualItemName);
+                    return;
+                }
+                if (!effectiveIsCopy && rawSourceItem.system === true) {
+                    blockedItems.push(actualItemName);
+                    return;
+                }
                 if (isDescendantOrSelf(sourceFullPath, effectiveTargetPath)) return;
 
-                const parentOfSource = sourceFullPath.substring(0, sourceFullPath.lastIndexOf("/"));
-                if (!effectiveIsCopy && effectiveTargetPath === parentOfSource) return;
+                if (!effectiveIsCopy && effectiveTargetPath.toLowerCase() === cleanSourceBase.toLowerCase()) return;
 
-                const isTakingOutFromTrash = isTrashPath(parentOfSource) && !isDroppingToTrash;
-                const cleanBaseName = isTakingOutFromTrash ? itemName.replace(/^\d+_/, "") : itemName;
+                const isTakingOutFromTrash = isTrashPath(cleanSourceBase) && !isDroppingToTrash;
+                const cleanBaseName = isTakingOutFromTrash ? actualItemName.replace(/^\d+_/, "") : actualItemName;
 
                 let uniqueTargetName = getUniqueName(targetFolderNode, cleanBaseName);
-                if (isDroppingToTrash && targetFolderNode[itemName]) {
+                if (isDroppingToTrash && findChildKeyCaseInsensitive(targetFolderNode, actualItemName, false)) {
                     let counter = 1;
-                    const baseName = `${Date.now()}_${itemName}`;
+                    const baseName = `${Date.now()}_${actualItemName}`;
                     uniqueTargetName = baseName;
-                    while (targetFolderNode[uniqueTargetName]) {
+                    while (findChildKeyCaseInsensitive(targetFolderNode, uniqueTargetName, false)) {
                         uniqueTargetName = `${baseName}_${counter++}`;
                     }
                 }
 
                 const sourceItemNode = cloneFSNode(rawSourceItem);
                 if (isDroppingToTrash) {
-                    sourceItemNode.originalPath = parentOfSource || "C:";
-                    await markDefaultDeleted(sourceFullPath);
+                    sourceItemNode.originalPath = cleanSourceBase;
                 } else if (isTakingOutFromTrash) {
                     delete sourceItemNode.originalPath;
                 }
 
-                const newTargetFullPath = effectiveTargetPath ? `${effectiveTargetPath}/${uniqueTargetName}` : uniqueTargetName;
-
-                if (isTakingOutFromTrash) {
-                    await unmarkDefaultDeleted(newTargetFullPath);
-                }
+                const newTargetFullPath = `${effectiveTargetPath}/${uniqueTargetName}`;
 
                 if (effectiveIsCopy) {
                     clearSystemProtection(sourceItemNode);
@@ -2360,46 +2380,47 @@ export default async function Explorer(root, options = {}) {
 
                     let moved = false;
                     try {
-                        moved = delete sourceFolder[itemName];
+                        moved = delete sourceFolder[actualItemName];
                     } catch (_) {
                         moved = false;
                     }
 
                     if (moved) {
                         targetFolderNode[uniqueTargetName] = sourceItemNode;
+                        if (isDroppingToTrash) {
+                            await markDefaultDeleted(sourceFullPath);
+                        } else if (isTakingOutFromTrash) {
+                            await unmarkDefaultDeleted(newTargetFullPath);
+                        }
+                        hasModified = true;
                     } else {
+                        // ロック中・保護対象で削除拒否された場合は実データを元のパスへ復元して中断
                         if (sourceItemNode.type === "file" || sourceItemNode.type === "app") {
                             await moveFileContent(newTargetFullPath, sourceFullPath).catch(() => deleteFileContentRecursive(newTargetFullPath));
                         } else if (sourceItemNode.type === "folder") {
                             await processStorageRecursively(sourceItemNode, newTargetFullPath, sourceFullPath, false).catch(() => deleteFileContentRecursive(newTargetFullPath));
                         }
-
-                        targetFolderNode[uniqueTargetName] = {
-                            type: "link",
-                            target: sourceItemNode.type === "link" ? sourceItemNode.target : sourceFullPath,
-                            lastModified: Date.now()
-                        };
+                        blockedItems.push(actualItemName);
                     }
-                    hasModified = true;
                 }
             };
 
             // 1. エクスプローラー内からのD&D（移動またはコピー）
             if (data.type === "explorer-icons") {
-                const sourcePath = data.sourcePath !== undefined ? data.sourcePath : currentPath;
-                const sourceFolder = resolveFS(sourcePath);
+                const rawSourcePath = data.sourcePath !== undefined ? data.sourcePath : currentPath;
+                const sourceResolved = resolveFSWithPath(rawSourcePath);
+                const sourceFolder = sourceResolved?.node;
                 if (!sourceFolder) return false;
+                const canonicalSourcePath = sourceResolved.canonicalPath.replace(/\/+$/, "") || "C:";
 
                 const sortedItems = [...data.draggedItems].sort((a, b) => {
-                    const pathA = sourcePath ? `${sourcePath}/${a.name}` : a.name;
-                    const pathB = sourcePath ? `${sourcePath}/${b.name}` : b.name;
+                    const pathA = `${canonicalSourcePath}/${a.name}`;
+                    const pathB = `${canonicalSourcePath}/${b.name}`;
                     return pathB.split("/").length - pathA.split("/").length;
                 });
 
                 for (const draggedInfo of sortedItems) {
-                    const itemName = draggedInfo.name;
-                    const sourceFullPath = sourcePath ? `${sourcePath}/${itemName}` : itemName;
-                    await processDropItem(sourceFullPath, sourceFolder, itemName);
+                    await processDropItem(canonicalSourcePath, sourceFolder, draggedInfo.name);
                 }
             }
             // 2. デスクトップからのD&D（移動またはコピー）
@@ -2414,9 +2435,7 @@ export default async function Explorer(root, options = {}) {
                 });
 
                 for (const itemName of sortedNames) {
-                    if (!desktopFS[itemName]) continue;
-                    const sourceFullPath = `C:/Desktop/${itemName}`;
-                    await processDropItem(sourceFullPath, desktopFS, itemName);
+                    await processDropItem("C:/Desktop", desktopFS, itemName);
                 }
             }
 
@@ -2425,7 +2444,13 @@ export default async function Explorer(root, options = {}) {
                 window.dispatchEvent(new Event("fs-updated"));
                 render(currentPath);
             }
-            return true;
+            if (blockedItems.length > 0) {
+                window.nexser?.windowAPI?.alertWindow(
+                    `次の項目は使用中（ロック中）またはシステム保護されているため移動できませんでした:\n${blockedItems.join(", ")}`,
+                    { title: "移動できません", parentWin: win }
+                );
+            }
+            return hasModified;
         } catch (err) {
             console.error("Drop processing error:", err);
             return false;
@@ -2927,7 +2952,8 @@ export default async function Explorer(root, options = {}) {
                     newPath = newPath.replace(/\/+$/, "");
                 }
 
-                const targetNode = resolveFS(newPath);
+                const resolved = resolveFSWithPath(newPath);
+                const targetNode = resolved?.node;
 
                 if (!targetNode) {
                     window.nexser?.windowAPI?.alertWindow(`指定されたパス「${newPath}」はフォルダではないか、存在しません。`, {
@@ -2939,17 +2965,19 @@ export default async function Explorer(root, options = {}) {
                     return;
                 }
 
+                const canonicalTarget = resolved.canonicalPath.replace(/\/+$/, "") || "C:";
+
                 if (targetNode.type === "folder") {
-                    if (newPath === currentPath) {
+                    if (canonicalTarget.toLowerCase() === currentPath.toLowerCase()) {
                         // 同じパスのまま Enter された場合は navigateTo が早期リターンするため直接ボタン表示へ戻す
-                        setupPathInput(pathLabel, newPath, onNavigate, onCancel);
+                        setupPathInput(pathLabel, canonicalTarget, onNavigate, onCancel);
                     } else {
-                        onNavigate(newPath);
+                        onNavigate(canonicalTarget);
                     }
                 } else {
-                    const lastSlash = newPath.lastIndexOf("/");
-                    const parentPath = lastSlash !== -1 ? newPath.substring(0, lastSlash) : "C:/";
-                    const itemName = lastSlash !== -1 ? newPath.substring(lastSlash + 1) : newPath;
+                    const lastSlash = canonicalTarget.lastIndexOf("/");
+                    const parentPath = lastSlash !== -1 ? canonicalTarget.substring(0, lastSlash) : "C:";
+                    const itemName = lastSlash !== -1 ? canonicalTarget.substring(lastSlash + 1) : canonicalTarget;
                     openFSItem(itemName, targetNode, parentPath);
                     onCancel();
                 }
@@ -3386,7 +3414,13 @@ export default async function Explorer(root, options = {}) {
     const handleFsRenamed = async (e) => {
         if (!isAlive()) return;
         const { oldPath, oldName, newName } = e.detail || {};
-        if (oldPath === `${currentPath}/${oldName}` && !autoArrange && viewMode === "icon" && iconPositions[oldName]) {
+        if (
+            oldPath &&
+            oldPath.toLowerCase() === `${currentPath}/${oldName}`.toLowerCase() &&
+            !autoArrange &&
+            viewMode === "icon" &&
+            iconPositions[oldName]
+        ) {
             iconPositions[newName] = iconPositions[oldName];
             delete iconPositions[oldName];
             const safePath = currentPath.replace(/\//g, "_") || "root";
@@ -3725,8 +3759,12 @@ function getDecodedContent(content) {
  * アイテムのプロパティを表示する
  */
 export async function showProperties(name, node, path) {
-    if (propertyWindows[path] && propertyWindows[path].isConnected) {
-        window.nexser?.windowAPI?.bringToFront(propertyWindows[path]);
+    const resolvedProp = resolveFSWithPath(path);
+    const canonicalPath = resolvedProp ? (resolvedProp.canonicalPath.replace(/\/+$/, "") || "C:") : path;
+    const propKey = canonicalPath.toLowerCase();
+
+    if (propertyWindows[propKey] && propertyWindows[propKey].isConnected) {
+        window.nexser?.windowAPI?.bringToFront(propertyWindows[propKey]);
         return;
     }
 
@@ -3807,8 +3845,8 @@ export async function showProperties(name, node, path) {
     let win = null;
 
     const cleanupPropertyRef = () => {
-        if (propertyWindows[path] === win) {
-            delete propertyWindows[path];
+        if (propertyWindows[propKey] === win) {
+            delete propertyWindows[propKey];
         }
         if (win && typeof win._propUnsub === "function") {
             win._propUnsub();
@@ -3893,7 +3931,7 @@ export async function showProperties(name, node, path) {
     });
 
     win = content?.closest(".window") || content;
-    propertyWindows[path] = win;
+    propertyWindows[propKey] = win;
 
     if (win && typeof window.nexser?.windowAPI?.on === "function") {
         win._propUnsub = window.nexser.windowAPI.on("windowDestroyed", (detail) => {

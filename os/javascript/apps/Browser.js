@@ -259,7 +259,10 @@ export default async function BrowserApp(root, options = {}) {
             <button type="button" class="browser-reload button" style="width: 26px; height: 24px; padding: 0; font-size: 12px; cursor: pointer;" data-tooltip="最新の情報に更新">↻</button>
             <button type="button" class="browser-home button" style="width: 26px; height: 24px; padding: 0; font-size: 12px; cursor: pointer;" data-tooltip="ホーム">🏠</button>
             <span style="font-size: 12px; font-family: 'MS PGothic', sans-serif; margin-left: 2px;">アドレス:</span>
-            <input type="text" class="border browser-address" placeholder="URL または検索キーワードを入力..." style="flex: 1; min-width: 80px; height: 24px; padding: 2px 6px; font-size: 12px; background: white; color: black; box-sizing: border-box;" />
+            <div style="flex: 1; min-width: 80px; display: flex; align-items: center; gap: 3px;">
+                <input type="text" class="border browser-address" placeholder="URL または検索キーワードを入力..." style="flex: 1; min-width: 60px; height: 24px; padding: 2px 6px; font-size: 12px; background: white; color: black; box-sizing: border-box;" />
+                <button type="button" class="browser-nav-badge button" style="display: none; height: 24px; padding: 0 6px; font-size: 11px; color: #000080; background: #e8eef7; white-space: nowrap; flex-shrink: 0; cursor: pointer; align-items: center;"></button>
+            </div>
             <button type="button" class="browser-go button" style="height: 24px; padding: 0 10px; font-size: 12px; cursor: pointer;" data-tooltip="移動 / 検索">移動</button>
             <button type="button" class="browser-bookmark-star button" style="width: 26px; height: 24px; padding: 0; font-size: 14px; line-height: 1; cursor: pointer;" data-tooltip="このページをブックマークに追加 (Ctrl+D)">☆</button>
             <button type="button" class="browser-external button" style="width: 26px; height: 24px; padding: 0; font-size: 12px; cursor: pointer;" data-tooltip="新しいブラウザタブで開く（表示できないサイト用）">↗</button>
@@ -279,6 +282,7 @@ export default async function BrowserApp(root, options = {}) {
     const newTabBtn = root.querySelector(".browser-new-tab");
     const toolbarEl = root.querySelector(".browser-toolbar");
     const addressInput = root.querySelector(".browser-address");
+    const navBadgeEl = root.querySelector(".browser-nav-badge");
     const goBtn = root.querySelector(".browser-go");
     const backBtn = root.querySelector(".browser-back");
     const forwardBtn = root.querySelector(".browser-forward");
@@ -379,6 +383,29 @@ export default async function BrowserApp(root, options = {}) {
         bookmarkStarBtn.dataset.tooltip = bookmarked
             ? "ブックマークを編集 / 削除 (Ctrl+D)"
             : "このページをブックマークに追加 (Ctrl+D)";
+
+        const entry = getTabCurrentEntry(tab);
+        const isCrossOriginSubNav = Boolean(
+            tab?.frame &&
+            !isSameOriginFrame(tab.frame) &&
+            entry.iframeBackDepth > 0
+        );
+        if (navBadgeEl) {
+            navBadgeEl.style.display = isCrossOriginSubNav ? "inline-flex" : "none";
+            if (isCrossOriginSubNav) {
+                navBadgeEl.textContent = `サイト内 +${entry.iframeBackDepth}`;
+                navBadgeEl.dataset.tooltip = `外部サイト内を移動中 (+${entry.iframeBackDepth}) / クリックで起点へ戻る`;
+            }
+        }
+        if (addressInput) {
+            const isEditingAddress = document.activeElement === addressInput;
+            addressInput.style.color = (!isEditingAddress && isCrossOriginSubNav) ? "#666" : "#000";
+            if (isCrossOriginSubNav) {
+                addressInput.dataset.tooltip = "起点URL（サイト内を移動中）";
+            } else {
+                delete addressInput.dataset.tooltip;
+            }
+        }
 
         if (tab?.isLoading) {
             reloadBtn.textContent = "✕";
@@ -550,11 +577,131 @@ export default async function BrowserApp(root, options = {}) {
         tabsContainer.appendChild(frag);
     }
 
+    // 同一オリジン（GitHub Pages 内ページ / 仮想FSの .html 等）のURL・SPA遷移・タイトルをリアルタイム同期
+    function formatSameOriginDisplayUrl(entry, href, hash = "") {
+        if (!href || href === "about:blank") return entry.displayUrl;
+        if (href.startsWith("blob:")) {
+            const baseLocal = entry.baseDisplayUrl || String(entry.displayUrl || "").split("#")[0];
+            return hash ? `${baseLocal}${hash}` : baseLocal;
+        }
+        if (/^https?:\/\//i.test(href)) {
+            return href;
+        }
+        return entry.displayUrl;
+    }
+
+    function attachSameOriginNavigationHooks(tab, frameEl) {
+        if (!tab || !frameEl || tab.frame !== frameEl || !isSameOriginFrame(frameEl)) return;
+
+        let cw;
+        let doc;
+        try {
+            cw = frameEl.contentWindow;
+            doc = frameEl.contentDocument;
+        } catch (_) {
+            return;
+        }
+        if (!cw || cw._nexserBrowserNavHooked) return;
+        cw._nexserBrowserNavHooked = true;
+
+        const syncSameOriginUi = (fromPopOrHash = false) => {
+            if (tab.frame !== frameEl) return;
+            const entry = getTabCurrentEntry(tab);
+            let href = "";
+            let hash = "";
+            let docTitle = "";
+            try {
+                href = cw.location?.href || "";
+                hash = cw.location?.hash || "";
+                docTitle = doc?.title?.trim() || "";
+            } catch (_) {
+                return;
+            }
+
+            const nextDisplay = formatSameOriginDisplayUrl(entry, href, hash);
+            const changedUrl = nextDisplay !== entry.displayUrl;
+            entry.displayUrl = nextDisplay;
+            if (docTitle) {
+                tab.title = docTitle;
+            } else if (changedUrl) {
+                tab.title = deriveTabTitle(nextDisplay);
+            }
+
+            if (fromPopOrHash && (tab.pendingNavType === "iframe-back" || tab.pendingNavType === "iframe-forward")) {
+                tab.pendingNavType = null;
+                if (tab.pendingNavTimer) {
+                    clearTimeout(tab.pendingNavTimer);
+                    tab.pendingNavTimer = null;
+                }
+                setTabLoadingState(tab, false);
+            }
+
+            if (tab.id === activeTabId) {
+                if (document.activeElement !== addressInput) {
+                    addressInput.value = entry.displayUrl;
+                }
+                updateNavButtons();
+                updateWindowHeaderAndStatus();
+            }
+            renderTabBar();
+        };
+
+        // SPA の pushState / replaceState をフックしてリアルタイム反映
+        try {
+            const origPushState = cw.history.pushState.bind(cw.history);
+            cw.history.pushState = function (...args) {
+                const ret = origPushState(...args);
+                const entry = getTabCurrentEntry(tab);
+                entry.iframeBackDepth++;
+                entry.iframeForwardDepth = 0;
+                jointHistoryOwnerTabId = tab.id;
+                syncSameOriginUi(false);
+                return ret;
+            };
+
+            const origReplaceState = cw.history.replaceState.bind(cw.history);
+            cw.history.replaceState = function (...args) {
+                const ret = origReplaceState(...args);
+                syncSameOriginUi(false);
+                return ret;
+            };
+        } catch (_) { }
+
+        cw.addEventListener("popstate", () => {
+            syncSameOriginUi(true);
+        });
+
+        cw.addEventListener("hashchange", () => {
+            if (!tab.pendingNavType) {
+                const entry = getTabCurrentEntry(tab);
+                entry.iframeBackDepth++;
+                entry.iframeForwardDepth = 0;
+                jointHistoryOwnerTabId = tab.id;
+            }
+            syncSameOriginUi(true);
+        });
+
+        // 動的に書き換わる <title> の追従（軽量監視・ページ切替時に破棄）
+        if (tab.titleObserver) {
+            try { tab.titleObserver.disconnect(); } catch (_) { }
+            tab.titleObserver = null;
+        }
+        if (doc?.head && typeof MutationObserver === "function") {
+            const titleObs = new MutationObserver(() => syncSameOriginUi(false));
+            titleObs.observe(doc.head, { subtree: true, childList: true, characterData: true });
+            tab.titleObserver = titleObs;
+        }
+    }
+
     // タブ専用の <iframe> を生成・差し替え（アドレスバー移動時に window.history を汚さない設計）
     function replaceTabFrame(tab, frameSrc) {
         if (tab.pendingNavTimer) {
             clearTimeout(tab.pendingNavTimer);
             tab.pendingNavTimer = null;
+        }
+        if (tab.titleObserver) {
+            try { tab.titleObserver.disconnect(); } catch (_) { }
+            tab.titleObserver = null;
         }
         tab.pendingNavType = null;
         tab.hasInitialLoad = false;
@@ -589,21 +736,36 @@ export default async function BrowserApp(root, options = {}) {
             const atCap = curLen >= 50;
             lastObservedHistoryLength = curLen;
 
-            // 同一オリジン時は実タイトル・実URLを同期
+            // 同一オリジン時は実タイトル・実URL・SPAフックを同期
             let sameOriginHref = null;
+            let sameOriginHash = "";
             let sameOriginTitle = null;
             try {
                 sameOriginHref = newFrame.contentWindow?.location?.href || null;
+                sameOriginHash = newFrame.contentWindow?.location?.hash || "";
                 sameOriginTitle = newFrame.contentDocument?.title?.trim() || null;
             } catch (_) { }
 
+            if (sameOriginHref) {
+                attachSameOriginNavigationHooks(tab, newFrame);
+            }
             if (sameOriginTitle) {
                 tab.title = sameOriginTitle;
             }
 
+            const resolvedDisplay = sameOriginHref
+                ? formatSameOriginDisplayUrl(entry, sameOriginHref, sameOriginHash)
+                : null;
+
             if (!tab.hasInitialLoad) {
                 // 新規 iframe マウント直後の初回ロード完了
                 tab.hasInitialLoad = true;
+                if (resolvedDisplay) {
+                    entry.displayUrl = resolvedDisplay;
+                    if (tab.id === activeTabId && document.activeElement !== addressInput) {
+                        addressInput.value = resolvedDisplay;
+                    }
+                }
             } else if (tab.pendingNavType === "iframe-back" || tab.pendingNavType === "iframe-forward") {
                 // 戻る／進むボタン経由のロード完了
                 tab.pendingNavType = null;
@@ -611,19 +773,19 @@ export default async function BrowserApp(root, options = {}) {
                     clearTimeout(tab.pendingNavTimer);
                     tab.pendingNavTimer = null;
                 }
-                if (sameOriginHref && /^https?:\/\//i.test(sameOriginHref)) {
-                    entry.displayUrl = sameOriginHref;
+                if (resolvedDisplay) {
+                    entry.displayUrl = resolvedDisplay;
                     if (tab.id === activeTabId && document.activeElement !== addressInput) {
-                        addressInput.value = sameOriginHref;
+                        addressInput.value = resolvedDisplay;
                     }
                 }
             } else {
                 // iframe 内部でのリンククリック等による遷移を検知し、history.back() 対象として記録
-                if (sameOriginHref && /^https?:\/\//i.test(sameOriginHref) && sameOriginHref !== entry.displayUrl) {
-                    entry.displayUrl = sameOriginHref;
-                    if (!sameOriginTitle) tab.title = deriveTabTitle(sameOriginHref);
+                if (resolvedDisplay && resolvedDisplay !== entry.displayUrl) {
+                    entry.displayUrl = resolvedDisplay;
+                    if (!sameOriginTitle) tab.title = deriveTabTitle(resolvedDisplay);
                     if (tab.id === activeTabId && document.activeElement !== addressInput) {
-                        addressInput.value = sameOriginHref;
+                        addressInput.value = resolvedDisplay;
                     }
                     entry.iframeBackDepth++;
                     entry.iframeForwardDepth = 0;
@@ -675,6 +837,7 @@ export default async function BrowserApp(root, options = {}) {
                 tab.historyList = tab.historyList.slice(0, tab.historyIndex + 1);
                 tab.historyList.push({
                     displayUrl: resolved.displayUrl,
+                    baseDisplayUrl: String(resolved.displayUrl || "").split("#")[0],
                     frameSrc: resolved.frameSrc,
                     title: resolved.title,
                     iframeBackDepth: 0,
@@ -854,6 +1017,10 @@ export default async function BrowserApp(root, options = {}) {
         if (tab.pendingNavTimer) {
             clearTimeout(tab.pendingNavTimer);
             tab.pendingNavTimer = null;
+        }
+        if (tab.titleObserver) {
+            try { tab.titleObserver.disconnect(); } catch (_) { }
+            tab.titleObserver = null;
         }
         if (tab.frame) {
             try { tab.frame.src = "about:blank"; } catch (_) { }
@@ -1374,7 +1541,12 @@ export default async function BrowserApp(root, options = {}) {
     let addressJustFocused = false;
     addressInput.addEventListener("focus", () => {
         addressJustFocused = true;
+        addressInput.style.color = "#000";
         requestAnimationFrame(() => addressInput.select());
+    });
+    addressInput.addEventListener("blur", () => {
+        addressJustFocused = false;
+        updateNavButtons();
     });
     addressInput.addEventListener("mouseup", (e) => {
         if (addressJustFocused) {
@@ -1420,6 +1592,15 @@ export default async function BrowserApp(root, options = {}) {
     reloadBtn.addEventListener("click", () => reloadTab(getActiveTab()));
     backBtn.addEventListener("click", () => goBack(getActiveTab()));
     forwardBtn.addEventListener("click", () => goForward(getActiveTab()));
+    navBadgeEl?.addEventListener("click", () => {
+        const tab = getActiveTab();
+        if (!tab) return;
+        const entry = getTabCurrentEntry(tab);
+        entry.iframeBackDepth = 0;
+        entry.iframeForwardDepth = 0;
+        replaceTabFrame(tab, entry.frameSrc);
+        updateNavButtons();
+    });
 
     // --- 共通ダイアログ連携（仮想FSの .html / .url を開く・任意フォルダへショートカット保存） ---
     async function openLocalFileWithDialog() {

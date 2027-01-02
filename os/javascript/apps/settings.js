@@ -2,10 +2,18 @@
 import { openDB } from "../db.js";
 import { clearRecent } from "../recent.js";
 import { FS, forceSave } from "../fs.js";
-import { resolveFS } from "../fs-utils.js";
-import { getFileContent } from "../fs-db.js";
+import { resolveFS, readFileContent, isSystemMetaKey, isChildNodeObject } from "../fs-utils.js";
 
 const STORE = "settings";
+
+function escapeHTML(str) {
+    return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+}
 
 function showConfirm(root, message, onYes, onNo) {
     const win = root.closest(".window");
@@ -457,66 +465,126 @@ export default async function SettingsApp(content) {
         tabsEl.appendChild(btn);
     });
 
+    // Win95 コントロールパネル風 共通グループボックス生成ヘルパー
+    function createGroupBox(titleText) {
+        const box = document.createElement("div");
+        box.className = "settings-group";
+
+        const titleEl = document.createElement("div");
+        titleEl.className = "settings-group-title";
+        titleEl.textContent = titleText;
+
+        const body = document.createElement("div");
+        body.className = "settings-group-body";
+
+        box.append(titleEl, body);
+        return { box, body };
+    }
+
     selectTab("appearance");
 
     /* ---------- Appearance ---------- */
     async function renderAppearance(root) {
         root.innerHTML = "";
 
-        // 共通カラーリスト
+        const [savedDeskColor, savedWpUrl, savedWpStyle, savedAnimEnabled] = await Promise.all([
+            loadSetting("desktopColor"),
+            loadSetting("wallpaperUrl"),
+            loadSetting("wallpaperStyle"),
+            loadSetting("windowAnimationEnabled")
+        ]);
+        if (currentTabId !== "appearance") return;
+
+        let previewDeskColor = savedDeskColor || "#52adad";
+        let previewWpUrl = savedWpUrl || null;
+        let previewWpStyle = savedWpStyle || "fill";
+
+        const stack = document.createElement("div");
+        stack.className = "settings-stack";
+
+        // 1. ライブプレビュー（Win95「画面のプロパティ」風）
+        const previewGroup = createGroupBox("Preview");
+        const previewStage = document.createElement("div");
+        previewStage.className = "settings-appearance-preview";
+        previewStage.innerHTML = `
+            <div class="settings-mini-win inactive">
+                <div class="settings-mini-titlebar"><span>Inactive Window</span><span>_ □ ×</span></div>
+                <div class="settings-mini-body"></div>
+            </div>
+            <div class="settings-mini-win active">
+                <div class="settings-mini-titlebar"><span>Active Window</span><span>_ □ ×</span></div>
+                <div class="settings-mini-body">Window Text</div>
+            </div>
+        `;
+        const miniActiveBar = previewStage.querySelector(".settings-mini-win.active .settings-mini-titlebar");
+        const miniInactiveBar = previewStage.querySelector(".settings-mini-win.inactive .settings-mini-titlebar");
+
+        const updateAppearancePreview = () => {
+            previewStage.style.backgroundColor = previewDeskColor || "#52adad";
+            previewStage.style.backgroundImage = previewWpUrl ? `url(${previewWpUrl})` : "none";
+            applyBackgroundStyle(previewStage, previewWpStyle);
+
+            if (miniActiveBar) {
+                miniActiveBar.style.background = themeColor2
+                    ? `linear-gradient(90deg, ${themeColor || DEFAULT_COLOR}, ${themeColor2})`
+                    : (themeColor || DEFAULT_COLOR);
+            }
+            if (miniInactiveBar) {
+                miniInactiveBar.style.background = inactiveThemeColor2
+                    ? `linear-gradient(90deg, ${inactiveThemeColor || "gray"}, ${inactiveThemeColor2})`
+                    : (inactiveThemeColor || "gray");
+            }
+        };
+        updateAppearancePreview();
+        previewGroup.body.appendChild(previewStage);
+
+        // 共通カラーパレット
         const colors = ["#1E90FF", "#FF4500", "#32CD32", "#FFD700", "#8A2BE2",
             "#FF1493", "#00CED1", "#FF8C00", "#A52A2A", "#2F4F4F"];
 
-        // パレット生成ヘルパー関数
         function createColorPalette(onClickCallback) {
             const container = document.createElement("div");
-            container.style.display = "flex";
-            container.style.flexWrap = "wrap";
-            container.style.gap = "4px";
-            container.style.margin = "8px 0";
-
+            container.className = "settings-palette";
             colors.forEach(c => {
                 const btn = document.createElement("button");
+                btn.type = "button";
+                btn.className = "settings-swatch";
                 btn.style.background = c;
-                btn.style.width = "24px";
-                btn.style.height = "24px";
+                btn.title = c;
                 btn.onclick = () => onClickCallback(c);
                 container.appendChild(btn);
             });
             return container;
         }
 
-        /* ---- Titlebar Color ---- */
-        const block1 = document.createElement("div");
-        block1.style.marginBottom = "12px";
-        block1.innerHTML = `<div>Top Window Titlebar Color</div>`;
+        // 2. タイトルバー配色（Active / Inactive を2カラム並列配置）
+        const titlebarsGrid = document.createElement("div");
+        titlebarsGrid.className = "settings-grid-2";
 
-        // 1つ目の色（左）
+        /* ---- Active Titlebar Color ---- */
+        const activeGroup = createGroupBox("Active Titlebar");
+
         const colorInput1 = document.createElement("input");
         colorInput1.type = "color";
         colorInput1.value = themeColor.startsWith("#") ? themeColor : "#00008b";
 
-        // グラデーション有効化チェックボックス
         const enableGradient = document.createElement("input");
         enableGradient.type = "checkbox";
         enableGradient.checked = !!themeColor2;
-        enableGradient.style.marginLeft = "8px";
 
-        const labelGradient = document.createElement("span");
-        labelGradient.textContent = " Gradient: ";
-        labelGradient.style.marginLeft = "4px";
-        labelGradient.style.fontSize = "13px";
+        const gradCheckLabel = document.createElement("label");
+        gradCheckLabel.className = "settings-check-label";
+        gradCheckLabel.append(enableGradient, document.createTextNode("Gradient"));
 
-        // 2つ目の色（右）
         const colorInput2 = document.createElement("input");
         colorInput2.type = "color";
         colorInput2.value = (themeColor2 && themeColor2.startsWith("#")) ? themeColor2 : "#00bfff";
         colorInput2.disabled = !enableGradient.checked;
 
-        // 色更新ロジック
         const updateTitlebar = async () => {
             themeColor = colorInput1.value;
             themeColor2 = enableGradient.checked ? colorInput2.value : null;
+            updateAppearancePreview();
             await saveSetting("titlebarColor", themeColor);
             await saveSetting("titlebarColor2", themeColor2);
             window.nexser?.windowAPI.refreshTopWindow();
@@ -530,10 +598,9 @@ export default async function SettingsApp(content) {
         };
 
         const colorControls = document.createElement("div");
-        colorControls.style.margin = "4px 0";
-        colorControls.append(colorInput1, enableGradient, labelGradient, colorInput2);
+        colorControls.className = "settings-row";
+        colorControls.append(colorInput1, gradCheckLabel, colorInput2);
 
-        // パレットの生成 (タイトルバー用)
         const palette = createColorPalette((selectedColor) => {
             enableGradient.checked = false;
             colorInput2.disabled = true;
@@ -541,27 +608,22 @@ export default async function SettingsApp(content) {
             updateTitlebar();
         });
 
-        // グラデーションサンプルパレット
         const gradientSamples = [
-            { c1: "#1E90FF", c2: "#00CED1" }, // Blue-Cyan
-            { c1: "#FF4500", c2: "#FFD700" }, // Orange-Gold
-            { c1: "#8A2BE2", c2: "#FF1493" }, // Purple-Pink
-            { c1: "#32CD32", c2: "#00FA9A" }, // Green-SpringGreen
-            { c1: "#2F4F4F", c2: "#A9A9A9" }, // Dark-Gray
-            { c1: "#0A246A", c2: "#A6CAF0" }  //Windows2000-theme
+            { c1: "#1E90FF", c2: "#00CED1" },
+            { c1: "#FF4500", c2: "#FFD700" },
+            { c1: "#8A2BE2", c2: "#FF1493" },
+            { c1: "#32CD32", c2: "#00FA9A" },
+            { c1: "#2F4F4F", c2: "#A9A9A9" },
+            { c1: "#0A246A", c2: "#A6CAF0" }
         ];
 
         const gradPalette = document.createElement("div");
-        gradPalette.style.display = "flex";
-        gradPalette.style.flexWrap = "wrap";
-        gradPalette.style.gap = "4px";
-        gradPalette.style.marginBottom = "8px";
-
+        gradPalette.className = "settings-palette";
         gradientSamples.forEach(g => {
             const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "settings-swatch-wide";
             btn.style.background = `linear-gradient(90deg, ${g.c1}, ${g.c2})`;
-            btn.style.width = "48px";
-            btn.style.height = "24px";
             btn.onclick = () => {
                 enableGradient.checked = true;
                 colorInput2.disabled = false;
@@ -572,8 +634,8 @@ export default async function SettingsApp(content) {
             gradPalette.appendChild(btn);
         });
 
-        // リセットボタン
         const resetBtn = document.createElement("button");
+        resetBtn.type = "button";
         resetBtn.textContent = "Reset Default";
         resetBtn.onclick = () => {
             colorInput1.value = "#00008b";
@@ -582,14 +644,14 @@ export default async function SettingsApp(content) {
             updateTitlebar();
         };
 
-        block1.append(colorControls, palette, gradPalette, resetBtn);
+        const activeActions = document.createElement("div");
+        activeActions.className = "settings-row";
+        activeActions.appendChild(resetBtn);
 
+        activeGroup.body.append(colorControls, palette, gradPalette, activeActions);
 
-
-        /* ---- Inactive Titlebar Color (★追加) ---- */
-        const blockInactive = document.createElement("div");
-        blockInactive.style.marginTop = "12px";
-        blockInactive.innerHTML = `<div>Inactive Window Titlebar Color</div>`;
+        /* ---- Inactive Titlebar Color ---- */
+        const inactiveGroup = createGroupBox("Inactive Titlebar");
 
         const inactColorInput1 = document.createElement("input");
         inactColorInput1.type = "color";
@@ -598,12 +660,10 @@ export default async function SettingsApp(content) {
         const inactEnableGradient = document.createElement("input");
         inactEnableGradient.type = "checkbox";
         inactEnableGradient.checked = !!inactiveThemeColor2;
-        inactEnableGradient.style.marginLeft = "8px";
 
-        const inactLabelGradient = document.createElement("span");
-        inactLabelGradient.textContent = " Gradient: ";
-        inactLabelGradient.style.marginLeft = "4px";
-        inactLabelGradient.style.fontSize = "13px";
+        const inactGradLabel = document.createElement("label");
+        inactGradLabel.className = "settings-check-label";
+        inactGradLabel.append(inactEnableGradient, document.createTextNode("Gradient"));
 
         const inactColorInput2 = document.createElement("input");
         inactColorInput2.type = "color";
@@ -613,6 +673,7 @@ export default async function SettingsApp(content) {
         const updateInactiveTitlebar = async () => {
             inactiveThemeColor = inactColorInput1.value;
             inactiveThemeColor2 = inactEnableGradient.checked ? inactColorInput2.value : null;
+            updateAppearancePreview();
             await saveSetting("inactiveTitlebarColor", inactiveThemeColor);
             await saveSetting("inactiveTitlebarColor2", inactiveThemeColor2);
             window.nexser?.windowAPI.refreshTopWindow();
@@ -626,11 +687,18 @@ export default async function SettingsApp(content) {
         };
 
         const inactColorControls = document.createElement("div");
-        inactColorControls.style.margin = "4px 0";
-        inactColorControls.append(inactColorInput1, inactEnableGradient, inactLabelGradient, inactColorInput2);
+        inactColorControls.className = "settings-row";
+        inactColorControls.append(inactColorInput1, inactGradLabel, inactColorInput2);
 
-        // ★ 非アクティブ用リセットボタンを追加
+        const inactPalette = createColorPalette((selectedColor) => {
+            inactEnableGradient.checked = false;
+            inactColorInput2.disabled = true;
+            inactColorInput1.value = selectedColor;
+            updateInactiveTitlebar();
+        });
+
         const inactResetBtn = document.createElement("button");
+        inactResetBtn.type = "button";
         inactResetBtn.textContent = "Reset Default";
         inactResetBtn.onclick = () => {
             inactColorInput1.value = "#808080";
@@ -639,27 +707,27 @@ export default async function SettingsApp(content) {
             updateInactiveTitlebar();
         };
 
-        blockInactive.append(inactColorControls, inactResetBtn);
+        const inactActions = document.createElement("div");
+        inactActions.className = "settings-row";
+        inactActions.appendChild(inactResetBtn);
 
-        /* ---- Desktop Background (Color & Image) ---- */
-        const block2 = document.createElement("div");
-        block2.style.marginTop = "12px";
-        block2.innerHTML = `<div>Desktop Background</div>`;
+        inactiveGroup.body.append(inactColorControls, inactPalette, inactActions);
+        titlebarsGrid.append(activeGroup.box, inactiveGroup.box);
 
-        // 背景色入力 (Titlebar側と同じ挙動)
+        // 3. デスクトップ背景（背景色＆壁紙）
+        const deskGroup = createGroupBox("Desktop Background & Wallpaper");
+
         const deskInput = document.createElement("input");
         deskInput.type = "color";
-        deskInput.value = (await loadSetting("desktopColor")) || "#52adad";
-        deskInput.style.marginRight = "6px";
-        deskInput.style.verticalAlign = "middle";
+        deskInput.value = previewDeskColor;
         deskInput.oninput = async () => {
+            previewDeskColor = deskInput.value;
+            updateAppearancePreview();
             await saveSetting("desktopColor", deskInput.value);
             applyDesktopBackground();
         };
 
-        // 表示形式ドロップダウン (ピッカーの横に配置)
         const styleSelect = document.createElement("select");
-        styleSelect.style.verticalAlign = "middle";
         const styles = [
             { id: "fill", label: "Fill (拡大して全体)" },
             { id: "fit", label: "Fit (全体を表示)" },
@@ -667,42 +735,49 @@ export default async function SettingsApp(content) {
             { id: "tile", label: "Tile (並べて表示)" },
             { id: "center", label: "Center (中央)" }
         ];
-
-        const currentStyle = await loadSetting("wallpaperStyle") || "fill";
         styles.forEach(s => {
             const opt = document.createElement("option");
             opt.value = s.id;
             opt.textContent = s.label;
-            if (s.id === currentStyle) opt.selected = true;
+            if (s.id === previewWpStyle) opt.selected = true;
             styleSelect.appendChild(opt);
         });
-
         styleSelect.onchange = async () => {
+            previewWpStyle = styleSelect.value;
+            updateAppearancePreview();
             await saveSetting("wallpaperStyle", styleSelect.value);
             applyDesktopBackground();
         };
 
-        // パレットの生成 (デスクトップ背景用)
-        const deskPalette = createColorPalette(async (selectedColor) => {
-            deskInput.value = selectedColor;
-            await saveSetting("desktopColor", selectedColor);
-            applyDesktopBackground();
-        });
-
-        // 背景色リセットボタン
         const deskResetBtn = document.createElement("button");
-        deskResetBtn.textContent = "Reset Default";
+        deskResetBtn.type = "button";
+        deskResetBtn.textContent = "Reset Color";
         deskResetBtn.onclick = async () => {
             const defaultDeskColor = "#52adad";
             deskInput.value = defaultDeskColor;
+            previewDeskColor = defaultDeskColor;
+            updateAppearancePreview();
             await saveSetting("desktopColor", defaultDeskColor);
             applyDesktopBackground();
         };
 
-        const wpBlock = document.createElement("div");
-        wpBlock.style.marginTop = "8px";
+        const deskTopRow = document.createElement("div");
+        deskTopRow.className = "settings-row";
+        deskTopRow.append(deskInput, styleSelect, deskResetBtn);
+
+        const deskPalette = createColorPalette(async (selectedColor) => {
+            deskInput.value = selectedColor;
+            previewDeskColor = selectedColor;
+            updateAppearancePreview();
+            await saveSetting("desktopColor", selectedColor);
+            applyDesktopBackground();
+        });
+
+        const wpRow = document.createElement("div");
+        wpRow.className = "settings-row";
 
         const wpBtn = document.createElement("button");
+        wpBtn.type = "button";
         wpBtn.textContent = "Select Wallpaper Image...";
         wpBtn.onclick = () => {
             const input = document.createElement("input");
@@ -712,6 +787,8 @@ export default async function SettingsApp(content) {
                 const file = e.target.files[0];
                 if (!file) return;
                 const dataUrl = await blobToDataURL(file);
+                previewWpUrl = dataUrl;
+                updateAppearancePreview();
                 await saveSetting("wallpaperUrl", dataUrl);
                 applyDesktopBackground();
                 window.nexser?.windowAPI.alertWindow("Wallpaper updated.", {
@@ -723,35 +800,34 @@ export default async function SettingsApp(content) {
         };
 
         const wpReset = document.createElement("button");
+        wpReset.type = "button";
         wpReset.textContent = "Clear Image";
-        wpReset.style.marginLeft = "4px";
         wpReset.onclick = async () => {
+            previewWpUrl = null;
+            updateAppearancePreview();
             await saveSetting("wallpaperUrl", null);
             applyDesktopBackground();
         };
+        wpRow.append(wpBtn, wpReset);
+        deskGroup.body.append(deskTopRow, deskPalette, wpRow);
 
-        wpBlock.append(wpBtn, wpReset);
-
-        // Block2の組み立て (構成をTitlebar側と統一)
-        block2.append(deskInput, styleSelect, deskPalette, deskResetBtn, wpBlock);
-
-        /* ---- Window Animation ---- */
-        const animBlock = document.createElement("div");
-        animBlock.style.marginTop = "12px";
-
+        // 4. ウィンドウ効果
+        const effectGroup = createGroupBox("Window Effects");
         const animToggle = document.createElement("input");
         animToggle.type = "checkbox";
-        animToggle.checked = (await loadSetting("windowAnimationEnabled")) ?? true;
+        animToggle.checked = savedAnimEnabled ?? true;
         animToggle.onchange = async () => {
             window.nexser?.windowAPI.setAnimationEnabled(animToggle.checked);
             await saveSetting("windowAnimationEnabled", animToggle.checked);
         };
 
         const animLabel = document.createElement("label");
-        animLabel.append(animToggle, document.createTextNode(" Enable Window Animations"));
-        animBlock.appendChild(animLabel);
+        animLabel.className = "settings-check-label";
+        animLabel.append(animToggle, document.createTextNode("Enable Window Animations (Minimize / Maximize)"));
+        effectGroup.body.appendChild(animLabel);
 
-        root.append(block1, blockInactive, block2, animBlock);
+        stack.append(previewGroup.box, titlebarsGrid, deskGroup.box, effectGroup.box);
+        root.appendChild(stack);
     }
 
     /* ---------- Screen Saver (新規タブ) 修正版 ---------- */
@@ -795,36 +871,12 @@ export default async function SettingsApp(content) {
         `;
         monitorContainer.append(monitorScreen, monitorLed);
 
-        // 2. Win95風のグループ枠(擬似Fieldset)
-        const ssControlBlock = document.createElement("div");
-        ssControlBlock.style.cssText = `
-            position: relative;
-            padding: 12px 8px 8px 8px; 
-            margin: 10px 0 0 0; 
-            border: 1px solid #dfdfdf; 
-            box-shadow: -1px -1px #000, inset 1px 1px #fff, inset -1px -1px #808080;
-            background: transparent;
-        `;
-
-        const ssLegend = document.createElement("div");
-        ssLegend.textContent = "Screen Saver";
-        // 背景色を親要素の背景色と同じ（#c0c0c0）にすることで、後ろの線を隠して切り抜いて見せる
-        ssLegend.style.cssText = `
-            position: absolute;
-            top: -9px;
-            left: 6px;
-            background: #c0c0c0; 
-            padding: 0 4px;
-            font-size: 13px;
-        `;
-
-        ssControlBlock.appendChild(ssLegend);
+        // 2. 共通 Win95 グループ枠を使用
+        const ssGroup = createGroupBox("Screen Saver");
+        const ssControlBlock = ssGroup.box;
 
         const ssInner = document.createElement("div");
-        ssInner.style.display = "flex";
-        ssInner.style.alignItems = "center";
-        ssInner.style.flexWrap = "wrap";
-        ssInner.style.gap = "8px";
+        ssInner.className = "settings-row";
 
         // セレクトボックス
         const ssSelect = document.createElement("select");
@@ -855,9 +907,9 @@ export default async function SettingsApp(content) {
         previewBtn.textContent = "Preview";
         previewBtn.style.padding = "2px 8px";
 
-        // ★追加：色設定オプション用コンテナ
+        // 詳細オプション用コンテナ
         const ssOptionsBlock = document.createElement("div");
-        ssOptionsBlock.style.cssText = "width: 100%; margin-top: 8px; padding-top: 8px; border-top: 1px solid #808080;";
+        ssOptionsBlock.style.cssText = "width: 100%; display: flex; flex-direction: column; gap: 6px; margin-top: 4px; padding-top: 8px; border-top: 1px solid #808080;";
 
         // ★追加：色設定UIの動的描画関数
         const renderColorSettings = async (type) => {
@@ -1212,12 +1264,13 @@ export default async function SettingsApp(content) {
             window.dispatchEvent(new Event("screensaver-settings-changed"));
         };
 
+        waitBlock.style.display = "inline-flex";
+        waitBlock.style.alignItems = "center";
+        waitBlock.style.gap = "4px";
         waitBlock.append(ssWaitLabel, ssWaitInput, ssWaitUnit);
         ssInner.append(ssSelect, previewBtn, waitBlock);
 
-        ssControlBlock.appendChild(ssInner);
-        ssControlBlock.appendChild(ssOptionsBlock); // ★色設定ブロックを追加
-
+        ssGroup.body.append(ssInner, ssOptionsBlock);
         ssBlock.append(monitorContainer, ssControlBlock);
 
         root.append(ssBlock);
@@ -1242,7 +1295,15 @@ export default async function SettingsApp(content) {
 
     /* ---------- Sound (機能拡張・安定版) ---------- */
     async function renderSound(root) {
-        root.innerHTML = "<b>System Event Sounds</b><hr>";
+        root.innerHTML = "";
+        const soundGroup = createGroupBox("System Event Sounds");
+        const soundDesc = document.createElement("div");
+        soundDesc.className = "settings-muted";
+        soundDesc.textContent = "C:/Programs/Music フォルダ内の音声ファイルを各OSイベントに割り当てます。";
+        const soundList = document.createElement("div");
+        soundList.className = "settings-sound-list";
+        soundGroup.body.append(soundDesc, soundList);
+        root.appendChild(soundGroup.box);
 
         // FSとConfigの初期化
         if (!FS["C:"]) FS["C:"] = { type: "folder" };
@@ -1258,19 +1319,21 @@ export default async function SettingsApp(content) {
             config = {};
         }
 
-        // 音声ファイル収集ロジック
+        // 音声ファイル収集ロジック（音声拡張子のみ抽出）
+        const AUDIO_EXT_REGEX = /\.(mp3|wav|ogg|m4a|flac|aac|webm|opus)$/i;
         const collectAudioFiles = (node, currentPath = "", visited = new Set()) => {
             let files = [];
             if (!node || typeof node !== "object" || visited.has(node)) return files;
             visited.add(node);
 
-            for (const name in node) {
-                if (["type", "system", "originalPath", "entry", "singleton", "target", "lastModified", "hidden", "size", "content"].includes(name)) continue;
+            for (const name of Object.keys(node)) {
+                if (isSystemMetaKey(name)) continue;
                 const child = node[name];
+                if (!isChildNodeObject(child)) continue;
                 const fullPath = currentPath ? `${currentPath}/${name}` : name;
-                if (child && child.type === "folder") {
+                if (child.type === "folder") {
                     files = files.concat(collectAudioFiles(child, fullPath, visited));
-                } else if (child && child.type === "file") {
+                } else if (child.type === "file" && AUDIO_EXT_REGEX.test(name)) {
                     files.push(fullPath);
                 }
             }
@@ -1295,61 +1358,92 @@ export default async function SettingsApp(content) {
         ];
 
         let previewAudio = null;
+        let previewObjectUrl = null;
+        let isSoundTabDestroyed = false;
+
+        const stopPreviewAudio = () => {
+            if (previewAudio) {
+                try { previewAudio.pause(); } catch (_) { }
+                previewAudio = null;
+            }
+            if (previewObjectUrl) {
+                try { URL.revokeObjectURL(previewObjectUrl); } catch (_) { }
+                previewObjectUrl = null;
+            }
+        };
 
         events.forEach(ev => {
             const row = document.createElement("div");
-            row.style.marginBottom = "8px";
-            row.innerHTML = `<label style="display:block; font-size:11px; margin-bottom:2px;">${ev.label}</label>`;
+            row.className = "settings-sound-row";
 
-            const controlsWrapper = document.createElement("div");
-            controlsWrapper.style.display = "flex";
-            controlsWrapper.style.gap = "4px";
+            const labelEl = document.createElement("label");
+            labelEl.className = "settings-field-label";
+            labelEl.textContent = ev.label;
 
             const select = document.createElement("select");
-            select.style.flex = "1";
-            select.style.fontSize = "11px";
-            select.innerHTML = `<option value="">(なし)</option>` +
-                files.map(f => `<option value="${f}" ${config[ev.id] === f ? 'selected' : ''}>${f}</option>`).join("");
+            select.style.width = "100%";
+
+            const noneOpt = document.createElement("option");
+            noneOpt.value = "";
+            noneOpt.textContent = "(なし)";
+            select.appendChild(noneOpt);
+
+            files.forEach(f => {
+                const opt = document.createElement("option");
+                opt.value = f;
+                opt.textContent = f;
+                if (config[ev.id] === f) opt.selected = true;
+                select.appendChild(opt);
+            });
 
             // 試聴ボタン
             const testBtn = document.createElement("button");
-            testBtn.textContent = "試聴";
-            testBtn.style.fontSize = "10px";
+            testBtn.type = "button";
+            testBtn.textContent = "▶ 試聴";
             testBtn.style.padding = "2px 6px";
-            testBtn.style.cursor = "pointer";
+            testBtn.disabled = !select.value;
+            testBtn.classList.toggle("pointer_none", !select.value);
 
             testBtn.onclick = async () => {
                 const selectedFile = select.value;
                 if (!selectedFile) return;
 
-                // 再生中の音を止める
-                if (previewAudio) {
-                    previewAudio.pause();
-                    previewAudio = null;
-                }
+                stopPreviewAudio();
 
-                const relPath = `Programs/Music/${selectedFile}`;
-                const fileNode = resolveFS(relPath);
-                if (!fileNode) return;
-
-                // 新DB形式の files ストアは "C:/..." フルパスをキーとするため C:/ を付与して取得
-                let audioData = fileNode.content;
-                if (audioData === "__EXTERNAL_DATA__") {
-                    audioData = await getFileContent(`C:/${relPath}`);
-                }
-
-                if (!audioData) {
-                    console.error("Audio data could not be loaded.");
+                const fullPath = `C:/Programs/Music/${selectedFile}`;
+                const audioData = await readFileContent(fullPath);
+                if (isSoundTabDestroyed || !audioData) {
+                    if (!audioData) console.error("Audio data could not be loaded.");
                     return;
                 }
 
-                previewAudio = new Audio(audioData);
+                let audioSrc = "";
+                if (audioData instanceof Blob) {
+                    previewObjectUrl = URL.createObjectURL(audioData);
+                    audioSrc = previewObjectUrl;
+                } else if (audioData instanceof ArrayBuffer || ArrayBuffer.isView(audioData)) {
+                    previewObjectUrl = URL.createObjectURL(new Blob([audioData]));
+                    audioSrc = previewObjectUrl;
+                } else if (typeof audioData === "string") {
+                    audioSrc = audioData;
+                } else {
+                    return;
+                }
+
+                previewAudio = new Audio(audioSrc);
+                previewAudio.onended = () => {
+                    if (previewObjectUrl && previewAudio?.src === previewObjectUrl) {
+                        try { URL.revokeObjectURL(previewObjectUrl); } catch (_) { }
+                        previewObjectUrl = null;
+                    }
+                };
                 previewAudio.play().catch(err => console.error("Playback failed:", err));
             };
 
             select.onchange = async () => {
+                testBtn.disabled = !select.value;
+                testBtn.classList.toggle("pointer_none", !select.value);
                 config[ev.id] = select.value || undefined;
-                // FS.System を FS["C:"].System に修正してパスを統一
                 if (!FS["C:"]) FS["C:"] = { type: "folder" };
                 if (!FS["C:"].System) FS["C:"].System = { type: "folder" };
 
@@ -1358,51 +1452,64 @@ export default async function SettingsApp(content) {
                 window.dispatchEvent(new Event("fs-updated"));
             };
 
-            controlsWrapper.append(select, testBtn);
-            row.appendChild(controlsWrapper);
-            root.appendChild(row);
+            row.append(labelEl, select, testBtn);
+            soundList.appendChild(row);
         });
 
-        // タブ移動時に確実に停止させる
+        // タブ移動時に確実に停止＆ObjectURL解放させる
         root._cleanup = () => {
-            if (previewAudio) {
-                previewAudio.pause();
-                previewAudio = null;
-            }
+            isSoundTabDestroyed = true;
+            stopPreviewAudio();
         };
     }
 
 
-    /* ---------- User (New) ---------- */
+    /* ---------- User ---------- */
     async function renderUser(root) {
-        root.innerHTML = "<b>User Profile</b><hr>";
+        root.innerHTML = "";
+        const currentUserName = (await loadSetting("userName")) || "Admin";
+        if (currentTabId !== "user") return;
 
-        const label = document.createElement("div");
+        const stack = document.createElement("div");
+        stack.className = "settings-stack";
+
+        const profileGroup = createGroupBox("User Profile");
+
+        const desc = document.createElement("div");
+        desc.className = "settings-muted";
+        desc.textContent = "スタートメニューやシステム情報に表示されるユーザー名を設定します（20文字以内）。";
+
+        const fieldRow = document.createElement("div");
+        fieldRow.className = "settings-field";
+
+        const label = document.createElement("label");
+        label.className = "settings-field-label";
         label.textContent = "Owner Name:";
-        label.style.marginBottom = "4px";
 
         const nameInput = document.createElement("input");
         nameInput.type = "text";
+        nameInput.maxLength = 20;
         nameInput.style.width = "100%";
-        nameInput.style.boxSizing = "border-box";
-        nameInput.value = (await loadSetting("userName")) || "Admin";
+        nameInput.value = currentUserName;
+
+        fieldRow.append(label, nameInput);
+
+        const actionsRow = document.createElement("div");
+        actionsRow.className = "settings-row";
+        actionsRow.style.justifyContent = "flex-end";
 
         const saveBtn = document.createElement("button");
+        saveBtn.type = "button";
         saveBtn.textContent = "Save Changes";
-        saveBtn.style.marginTop = "8px";
         saveBtn.onclick = async () => {
-            // --- バリデーション追加 ---
-            const newName = nameInput.value.trim(); // 前後の空白を削除
-
+            const newName = nameInput.value.trim();
             const parentWin = root.closest(".window");
 
             if (newName === "") {
-                // 空欄の場合は警告を出して中断
                 window.nexser?.windowAPI.alertWindow("名前を入力してください。空欄にすることはできません。", {
                     title: "Settings",
                     parentWin
                 });
-                // 入力欄をリセット（任意）
                 nameInput.value = (await loadSetting("userName")) || "Admin";
                 return;
             }
@@ -1414,7 +1521,6 @@ export default async function SettingsApp(content) {
                 });
                 return;
             }
-            // ------------------------
 
             await saveSetting("userName", newName);
             window.dispatchEvent(new CustomEvent("user-profile-updated", { detail: newName }));
@@ -1424,18 +1530,72 @@ export default async function SettingsApp(content) {
             });
         };
 
-        root.append(label, nameInput, saveBtn);
+        nameInput.addEventListener("keydown", (e) => {
+            if (e.isComposing || e.keyCode === 229) return;
+            if (e.key === "Enter") {
+                e.preventDefault();
+                saveBtn.click();
+            }
+        });
+
+        actionsRow.appendChild(saveBtn);
+        profileGroup.body.append(desc, fieldRow, actionsRow);
+        stack.appendChild(profileGroup.box);
+        root.appendChild(stack);
     }
 
     /* ---------- General ---------- */
     async function renderGeneral(root) {
         root.innerHTML = "";
+        const showRecentVal = (await loadSetting("showRecentItems")) ?? true;
+        if (currentTabId !== "general") return;
+
+        const stack = document.createElement("div");
+        stack.className = "settings-stack";
+
+        // 1. スタートメニュー・履歴設定（上部）
+        const recentGroup = createGroupBox("Start Menu & Recent Items");
+
+        const toggle = document.createElement("input");
+        toggle.type = "checkbox";
+        toggle.checked = showRecentVal;
+        toggle.onchange = async () => {
+            window.showRecent = toggle.checked;
+            await saveSetting("showRecentItems", toggle.checked);
+            window.dispatchEvent(new Event("recent-updated"));
+        };
+
+        const label = document.createElement("label");
+        label.className = "settings-check-label";
+        label.append(toggle, document.createTextNode("Show Recent Items in Start Menu"));
+
+        const clearRow = document.createElement("div");
+        clearRow.className = "settings-row";
+
+        const clearBtn = document.createElement("button");
+        clearBtn.type = "button";
+        clearBtn.textContent = "Clear Recent History";
+        clearBtn.onclick = () => {
+            showConfirm(content, "最近使った項目を削除しますか？", () => {
+                clearRecent();
+            });
+        };
+        clearRow.appendChild(clearBtn);
+        recentGroup.body.append(label, clearRow);
+
+        // 2. 設定初期化（下部の独立した危険操作枠へ分離）
+        const dangerGroup = createGroupBox("Factory Reset");
+        const dangerDesc = document.createElement("div");
+        dangerDesc.className = "settings-muted";
+        dangerDesc.textContent = "配色・壁紙・アニメーション・ユーザー名など、すべてのシステム設定を初期値に戻します（仮想FS上のファイルは消去されません）。";
+
+        const resetRow = document.createElement("div");
+        resetRow.className = "settings-row";
 
         const resetAll = document.createElement("button");
+        resetAll.type = "button";
         resetAll.textContent = "Reset All Settings";
-        resetAll.style.background = "#933";
-        resetAll.style.color = "#fff";
-        resetAll.style.marginBottom = "12px";
+        resetAll.className = "settings-danger-btn";
 
         resetAll.onclick = () => {
             showConfirm(content, "全ての設定を初期化しますか？", async () => {
@@ -1450,13 +1610,16 @@ export default async function SettingsApp(content) {
                     });
                     invalidateSettingCache(null);
 
-                    // --- 変数とDBのリセット ---
                     themeColor = DEFAULT_COLOR;
                     themeColor2 = null;
+                    inactiveThemeColor = "gray";
+                    inactiveThemeColor2 = null;
                     window.showRecent = true;
 
                     await saveSetting("titlebarColor", DEFAULT_COLOR);
                     await saveSetting("titlebarColor2", null);
+                    await saveSetting("inactiveTitlebarColor", "gray");
+                    await saveSetting("inactiveTitlebarColor2", null);
                     await saveSetting("desktopColor", null);
                     await saveSetting("wallpaperUrl", null);
                     await saveSetting("wallpaperStyle", "fill");
@@ -1464,23 +1627,17 @@ export default async function SettingsApp(content) {
                     await saveSetting("windowAnimationEnabled", true);
                     await saveSetting("userName", "Admin");
 
-                    // --- UIの更新 ---
                     applyDesktopBackground();
                     window.nexser?.windowAPI.setAnimationEnabled(true);
                     window.nexser?.windowAPI.refreshTopWindow();
                     window.dispatchEvent(new Event("recent-updated"));
 
-                    // 【修正】renderGeneral(content) を呼ぶとタブ領域ごと消える可能性があるため、
-                    // 成功メッセージのみを表示し、必要であればUIの状態を個別に更新する
                     window.nexser?.windowAPI.alertWindow("全ての設定が初期化されました。", {
                         title: "Settings",
                         parentWin: content.closest(".window")
                     });
 
-                    // querySelectorを使わず、すぐ下で定義されている toggle 変数自身を直接操作する
-                    // （※ブロックスコープの外の toggle 要素を安全に更新）
                     if (toggle) toggle.checked = true;
-
                 } catch (e) {
                     console.error("Reset failed:", e);
                     window.nexser?.windowAPI.alertWindow("初期化に失敗しました", {
@@ -1491,31 +1648,11 @@ export default async function SettingsApp(content) {
             });
         };
 
-        root.appendChild(resetAll);
+        resetRow.appendChild(resetAll);
+        dangerGroup.body.append(dangerDesc, resetRow);
 
-        const toggle = document.createElement("input");
-        toggle.type = "checkbox";
-        toggle.checked = (await loadSetting("showRecentItems")) ?? true;
-        toggle.onchange = async () => {
-            window.showRecent = toggle.checked;
-            await saveSetting("showRecentItems", toggle.checked);
-            window.dispatchEvent(new Event("recent-updated"));
-        };
-
-        const label = document.createElement("label");
-        label.style.display = "block";
-        label.append(toggle, document.createTextNode(" Show Recent in Start Menu"));
-
-        const clearBtn = document.createElement("button");
-        clearBtn.textContent = "Clear Recent History";
-        clearBtn.style.marginTop = "8px";
-        clearBtn.onclick = () => {
-            showConfirm(content, "最近使った項目を削除しますか？", () => {
-                clearRecent();
-            });
-        };
-
-        root.append(label, clearBtn);
+        stack.append(recentGroup.box, dangerGroup.box);
+        root.appendChild(stack);
     }
 
     // 単位変換
@@ -1533,14 +1670,19 @@ export default async function SettingsApp(content) {
     async function renderSystem(root) {
         root.innerHTML = "";
 
-        const info = document.createElement("div");
-        updateInfo();
-        const storageBox = document.createElement("div");
-        storageBox.style.marginTop = "10px";
-        storageBox.style.borderTop = "1px solid #666";
-        storageBox.style.paddingTop = "6px";
+        const stack = document.createElement("div");
+        stack.className = "settings-stack";
 
-        root.append(info, storageBox);
+        const infoGroup = createGroupBox("System Information");
+        const info = document.createElement("div");
+        info.className = "settings-sysinfo-grid";
+        infoGroup.body.appendChild(info);
+
+        const storageBox = document.createElement("div");
+        storageBox.className = "settings-stack";
+
+        stack.append(infoGroup.box, storageBox);
+        root.appendChild(stack);
 
         let activeStorageWorker = null;
 
@@ -1578,8 +1720,13 @@ export default async function SettingsApp(content) {
             showConfirm(root, `${storeName} のデータをすべて削除しますか？`, async () => {
                 try {
                     const db = await getDB();
-                    const tx = db.transaction(storeName, "readwrite");
-                    await tx.objectStore(storeName).clear();
+                    await new Promise((resolve, reject) => {
+                        const tx = db.transaction(storeName, "readwrite");
+                        tx.objectStore(storeName).clear();
+                        tx.oncomplete = () => resolve();
+                        tx.onerror = () => reject(tx.error || new Error("Clear failed"));
+                        tx.onabort = () => reject(tx.error || new Error("Clear aborted"));
+                    });
                     window.nexser?.windowAPI.alertWindow(`${storeName} を空にしました。`, {
                         title: "Settings",
                         parentWin
@@ -1651,17 +1798,12 @@ export default async function SettingsApp(content) {
             const frag = document.createDocumentFragment();
             let virtualUsedBytes = 0;
 
-            const title = document.createElement("b");
-            title.style.cssText = "display:block; font-size:16px; margin-bottom: 5px; padding-bottom: 5px; border-bottom:1px solid #000;";
-            title.textContent = "Storage Properties (C:)";
-            frag.appendChild(title);
-
-            // リストやグラフで共有するカラーパレットを定義
+            const storageGroup = createGroupBox("Storage Properties (C:)");
             const storage_colors = ["#000080", "#008080", "#800080", "#008000", "#808000", "#4682B4", "#D2691E"];
 
             const listTable = document.createElement("div");
-            listTable.style.fontSize = "13px";
-            listTable.style.marginBottom = "8px";
+            listTable.style.cssText = "font-size: 12px; background: #fff; padding: 4px 6px;";
+            listTable.className = "border";
 
             let colorIdx = 0;
             for (const [name, bytes] of Object.entries(sizes)) {
@@ -1669,10 +1811,10 @@ export default async function SettingsApp(content) {
                 const currentColor = storage_colors[colorIdx % storage_colors.length];
 
                 const row = document.createElement("div");
-                row.style.cssText = "display:flex; justify-content:space-between; align-items:center; padding:4px 0; border-bottom:1px dashed #ccc;";
+                row.style.cssText = "display:flex; justify-content:space-between; align-items:center; gap:8px; padding:4px 0; border-bottom:1px dashed #d0d0d0;";
 
                 const nameWrapper = document.createElement("div");
-                nameWrapper.style.cssText = "display:flex; flex-direction:column;";
+                nameWrapper.style.cssText = "display:flex; flex-direction:column; min-width:0;";
 
                 const nameTop = document.createElement("div");
                 nameTop.style.cssText = "display:flex; align-items:center;";
@@ -1687,7 +1829,6 @@ export default async function SettingsApp(content) {
                 nameTop.append(colorChip, nameSpan);
                 nameWrapper.appendChild(nameTop);
 
-                // 新DB形式のメタデータ内訳をサブテキスト表示
                 if (name === "kv" && typeof breakdown.kvNodes === "number") {
                     const sub = document.createElement("span");
                     sub.style.cssText = "font-size: 10px; color: #555; margin-left: 16px;";
@@ -1701,25 +1842,24 @@ export default async function SettingsApp(content) {
                 }
 
                 const rightSide = document.createElement("div");
-                rightSide.style.display = "flex";
-                rightSide.style.alignItems = "center";
-                rightSide.innerHTML = `<span style='margin-right:8px; font-size: 12px;'>${formatBytes(bytes)}</span>`;
+                rightSide.style.cssText = "display:flex; align-items:center; gap:8px; flex-shrink:0;";
+                const sizeSpan = document.createElement("span");
+                sizeSpan.style.cssText = "font-size:12px; font-family:monospace;";
+                sizeSpan.textContent = formatBytes(bytes);
+                rightSide.appendChild(sizeSpan);
 
-                // 🔴 【改善】settings だけでなく、ファイルシステムの中核である kv や files ストアもクリアされないよう保護
                 const PROTECTED_STORES = new Set(["settings", "kv", "files"]);
-
                 if (!PROTECTED_STORES.has(name)) {
                     const delBtn = document.createElement("button");
+                    delBtn.type = "button";
                     delBtn.textContent = "Clear";
-                    delBtn.style.fontSize = "12px";
-                    delBtn.style.padding = "0 4px";
+                    delBtn.style.cssText = "font-size:11px; padding:1px 6px;";
                     delBtn.onclick = () => clearStore(name);
                     rightSide.appendChild(delBtn);
                 } else {
-                    // 保護されているストアの場合は「Protected」と表示して視覚的に安全性を確保
                     const protectedLabel = document.createElement("span");
                     protectedLabel.textContent = "Protected";
-                    protectedLabel.style.cssText = "font-size: 11px; color: #808080; font-style: italic;";
+                    protectedLabel.style.cssText = "font-size: 11px; color: #777; font-style: italic;";
                     rightSide.appendChild(protectedLabel);
                 }
 
@@ -1727,7 +1867,6 @@ export default async function SettingsApp(content) {
                 listTable.appendChild(row);
                 colorIdx++;
             }
-            frag.appendChild(listTable);
 
             const freeSpace = Math.max(0, quota - virtualUsedBytes);
             const usedRatio = quota > 0 ? (virtualUsedBytes / quota) : 0;
@@ -1738,9 +1877,6 @@ export default async function SettingsApp(content) {
             const innerRadius = radius - (strokeWidth / 2);
             const circumference = 2 * Math.PI * innerRadius;
 
-            // ==========================================
-            // SVG円グラフの複数セグメント生成（小容量項目の視認性確保対応）
-            // ==========================================
             let pieCircles = "";
             let cumulativeRatio = 0;
             let pieColorIdx = 0;
@@ -1748,13 +1884,10 @@ export default async function SettingsApp(content) {
             for (const [name, bytes] of Object.entries(sizes)) {
                 if (bytes > 0) {
                     let itemRatio = bytes / quota;
-
-                    // 使用量が極端に少ない項目がグラフ上で潰れないよう、最小限の割合（例: 2.5%）を強制確保
                     const minRatio = 0.025;
                     if (itemRatio > 0 && itemRatio < minRatio) {
                         itemRatio = minRatio;
                     }
-
                     const itemLength = itemRatio * circumference;
                     const offset = -(cumulativeRatio * circumference);
 
@@ -1764,54 +1897,49 @@ export default async function SettingsApp(content) {
                     stroke-width="${strokeWidth}" 
                     stroke-dasharray="${itemLength} ${circumference}" 
                     stroke-dashoffset="${offset}" />`;
-
                     cumulativeRatio += itemRatio;
                 }
                 pieColorIdx++;
             }
 
+            const overviewRow = document.createElement("div");
+            overviewRow.className = "settings-storage-overview";
+
             const pieContainer = document.createElement("div");
-            pieContainer.style.cssText = "display:flex; justify-content:center; margin: 10px;";
+            pieContainer.style.cssText = "display:flex; justify-content:center; flex-shrink:0;";
             pieContainer.innerHTML = `
-        <svg width="100" height="100" viewBox="0 0 32 32" style="transform: rotate(-90deg);">
-            <!-- 空き容量 (マゼンタ背景) -->
+        <svg width="88" height="88" viewBox="0 0 32 32" style="transform: rotate(-90deg);">
             <circle cx="16" cy="16" r="${radius}" fill="#FF00FF" />
-            <!-- 使用量 (各ストアごとの色分け) -->
             ${pieCircles}
-            <!-- 枠線 -->
             <circle cx="16" cy="16" r="${radius}" fill="none" stroke="#000" stroke-width="0.25" />
         </svg>
     `;
-            frag.appendChild(pieContainer);
 
             const statsBox = document.createElement("div");
-            statsBox.style.padding = "5px";
-            statsBox.style.background = "#fff";
+            statsBox.style.cssText = "flex: 1 1 200px; padding: 6px 8px; background: #fff; box-sizing: border-box;";
             statsBox.className = "border";
             statsBox.innerHTML = `
-        <div style="display:flex; align-items:center; margin-bottom:6px; font-size:14px; color:#000080;">
-            <div style="width:12px; height:12px; background:#000080; margin-right:8px; border:1px solid #000;"></div>
+        <div style="display:flex; align-items:center; margin-bottom:4px; font-size:12px; color:#000080;">
+            <div style="width:10px; height:10px; background:#000080; margin-right:6px; border:1px solid #000;"></div>
             <span style="flex:1;">Used space:</span>
             <span style="font-weight:bold; font-family:monospace;">${formatBytes(virtualUsedBytes)}</span>
         </div>
-        <div style="display:flex; align-items:center; margin-bottom:6px; font-size:14px; color:#FF00FF;">
-            <div style="width:12px; height:12px; background:#FF00FF; margin-right:8px; border:1px solid #000;"></div>
+        <div style="display:flex; align-items:center; margin-bottom:4px; font-size:12px; color:#a000a0;">
+            <div style="width:10px; height:10px; background:#FF00FF; margin-right:6px; border:1px solid #000;"></div>
             <span style="flex:1;">Free space:</span>
             <span style="font-family:monospace;">${formatBytes(freeSpace)}</span>
         </div>
-        <div style="border-top:1px solid #000; margin:6px 0;"></div>
-        <div style="display:flex; justify-content:space-between; font-size:15px; font-weight:bold;">
+        <div style="border-top:1px solid #808080; margin:5px 0;"></div>
+        <div style="display:flex; justify-content:space-between; font-size:12px; font-weight:bold;">
             <span>Capacity:</span>
             <span style="font-family:monospace;">${formatBytes(quota)}</span>
         </div>
     `;
-            frag.appendChild(statsBox);
+            overviewRow.append(pieContainer, statsBox);
 
             const barContainer = document.createElement("div");
-            barContainer.style.marginTop = "12px";
-
             const barBg = document.createElement("div");
-            barBg.style.cssText = "width:100%; height:20px; background:#eee; position:relative; display:flex; overflow:hidden;";
+            barBg.style.cssText = "width:100%; height:16px; background:#eee; position:relative; display:flex; overflow:hidden;";
             barBg.className = "border";
 
             let barColorIdx = 0;
@@ -1821,10 +1949,8 @@ export default async function SettingsApp(content) {
                     const segment = document.createElement("div");
                     segment.style.cssText = `width: ${segmentWidth}%; height: 100%; background-color: ${storage_colors[barColorIdx % storage_colors.length]}; transition: opacity 0.2s;`;
                     segment.title = `${name}: ${formatBytes(bytes)}`;
-
                     segment.onmouseover = () => segment.style.opacity = "0.8";
                     segment.onmouseout = () => segment.style.opacity = "1";
-
                     barBg.appendChild(segment);
                 }
                 barColorIdx++;
@@ -1836,27 +1962,28 @@ export default async function SettingsApp(content) {
             barContainer.appendChild(barBg);
 
             const percentLabel = document.createElement("div");
-            percentLabel.style.cssText = "text-align:right; font-size:12px; font-weight:bold; color:#000080; margin-top:2px; font-family:monospace;";
+            percentLabel.style.cssText = "text-align:right; font-size:11px; font-weight:bold; color:#000080; margin-top:2px; font-family:monospace;";
             percentLabel.textContent = `${finalPercent}% Used`;
             barContainer.appendChild(percentLabel);
-            frag.appendChild(barContainer);
+
+            storageGroup.body.append(overviewRow, barContainer, listTable);
+            frag.appendChild(storageGroup.box);
 
             // ==========================================
             // システム診断・クリーンアップツールUI
             // ==========================================
-            const toolsSection = document.createElement("div");
-            toolsSection.style.cssText = "margin-top: 15px; border-top: 1px solid #666; padding-top: 10px;";
+            const toolsGroup = createGroupBox("System Maintenance & Repair");
+            const toolsSection = toolsGroup.body;
             toolsSection.innerHTML = `
-        <b style="display:block; margin-bottom:6px; font-size:13px;">System Tools</b>
-        <div style="display:flex; gap:6px; margin-bottom:8px;">
-            <button id="btn-scan" style="padding:4px 10px;">Scan System</button>
-            <button id="btn-clean" style="padding:4px 10px; background:#393; color:white;" disabled>Run Cleanup & Repair</button>
+        <div class="settings-row">
+            <button type="button" id="btn-scan">Scan System</button>
+            <button type="button" id="btn-clean" style="background:#2d7a2d; color:#fff;" disabled>Run Cleanup & Repair</button>
         </div>
-        <div id="maintenance-console" style="background:#000; color:#0f0; font-family:monospace; font-size:11px; padding:6px; height:70px; overflow-y:auto; border:1px solid #666; border-radius:2px;">
+        <div id="maintenance-console" class="border" style="background:#000; color:#0f0; font-family:monospace; font-size:11px; padding:6px; height:86px; overflow-y:auto; line-height:1.45;">
             システムは正常です。スキャンを実行してください。
         </div>
     `;
-            frag.appendChild(toolsSection);
+            frag.appendChild(toolsGroup.box);
 
             const btnScan = toolsSection.querySelector("#btn-scan");
             const btnClean = toolsSection.querySelector("#btn-clean");
@@ -1864,59 +1991,89 @@ export default async function SettingsApp(content) {
             let lastReport = null;
 
             btnScan.onclick = async () => {
-                consoleBox.innerHTML = "Scanning system structure and temporary files...";
-                const { diagnoseAndCleanFS } = await import("../fs.js");
+                if (btnScan.disabled) return;
+                btnScan.disabled = true;
+                btnClean.disabled = true;
+                consoleBox.textContent = "Scanning system structure and temporary files...";
 
-                setTimeout(async () => {
+                try {
+                    const { diagnoseAndCleanFS } = await import("../fs.js");
+                    await new Promise(r => setTimeout(r, 300));
+                    if (!document.body.contains(consoleBox) || currentTabId !== "system") return;
+
                     lastReport = await diagnoseAndCleanFS(false);
-                    consoleBox.innerHTML = "";
+                    if (!document.body.contains(consoleBox) || currentTabId !== "system") return;
 
                     if (lastReport.logs.length === 0) {
-                        consoleBox.innerHTML = "◇ スキャン完了: 検出された問題や不要なデータはありません。システムは完全にクリーンです。";
+                        consoleBox.textContent = "◇ スキャン完了: 検出された問題や不要なデータはありません。システムは完全にクリーンです。";
                         btnClean.disabled = true;
                     } else {
-                        consoleBox.innerHTML = "<b>◇ スキャン結果:</b><br>";
+                        const lines = ["<b>◇ スキャン結果:</b>"];
                         lastReport.logs.forEach(log => {
+                            const safeLog = escapeHTML(log);
                             if (log.includes("【警告】")) {
-                                const folderName = log.match(/'([^']+)'/)?.[1] || "不明なディレクトリ";
-                                consoleBox.innerHTML += `> <span style="color: #ff4d4d; font-weight: bold;">[破損検知] パス: C:/${folderName} が消失または不正です。</span><br>`;
+                                lines.push(`> <span style="color: #ff4d4d; font-weight: bold;">[破損検知] ${safeLog}</span>`);
                             } else {
-                                consoleBox.innerHTML += `> <span style="color: #ffb300;">${log}</span><br>`;
+                                lines.push(`> <span style="color: #ffb300;">${safeLog}</span>`);
                             }
                         });
                         if (lastReport.garbageNames && lastReport.garbageNames.length > 0) {
-                            consoleBox.innerHTML += `> <span style="color: #aaa;">[詳細] 検出された不要ファイル: ${lastReport.garbageNames.join(", ")}</span><br>`;
+                            lines.push(`> <span style="color: #aaa;">[詳細] ゴミ箱内ファイル: ${escapeHTML(lastReport.garbageNames.join(", "))}</span>`);
                         }
-                        consoleBox.innerHTML += `<br><span style="color: #0f0;">[要アクション] 不要ファイル: ${lastReport.garbageItems}件 / システム破損: ${lastReport.corruptionDetected ? "あり (要修復)" : "なし"}</span>`;
+                        const orphanCount = lastReport.orphanFiles || 0;
+                        lines.push(`<br><span style="color: #0f0;">[要アクション] 不要項目: ${lastReport.garbageItems}件 (孤立データ: ${orphanCount}件) / システム破損: ${lastReport.corruptionDetected ? "あり (要修復)" : "なし"}</span>`);
+                        consoleBox.innerHTML = lines.join("<br>");
                         btnClean.disabled = false;
                     }
                     consoleBox.scrollTop = consoleBox.scrollHeight;
-                }, 600);
+                } catch (err) {
+                    if (document.body.contains(consoleBox)) {
+                        consoleBox.textContent = `[エラー] スキャンに失敗しました: ${err?.message || err}`;
+                    }
+                } finally {
+                    if (document.body.contains(btnScan)) {
+                        btnScan.disabled = false;
+                    }
+                }
             };
 
             btnClean.onclick = () => {
                 const msg = lastReport?.corruptionDetected
-                    ? "データ破損が検出されています。システムファイルを復元し、ゴミ箱を空にしてもよろしいですか？"
-                    : "ゴミ箱を空にして一時データをクリーンアップしますか？";
+                    ? "データ破損が検出されています。システムファイルを修復し、ゴミ箱・孤立データをクリーンアップしてもよろしいですか？"
+                    : "ゴミ箱を空にして孤立・一時データをクリーンアップしますか？";
 
                 showConfirm(root, msg, async () => {
-                    consoleBox.innerHTML = "Executing system maintenance...";
-                    const { diagnoseAndCleanFS } = await import("../fs.js");
-
-                    const finalReport = await diagnoseAndCleanFS(true);
-
-                    consoleBox.innerHTML = "<b>[メンテナンス完了]</b><br>";
-                    finalReport.logs.forEach(log => {
-                        consoleBox.innerHTML += `<span style="color:#fff;">> ${log}</span><br>`;
-                    });
-                    if (finalReport.garbageNames && finalReport.garbageNames.length > 0) {
-                        consoleBox.innerHTML += `> <span style="color: #aaa;">[詳細] 削除されたファイル: ${finalReport.garbageNames.join(", ")}</span><br>`;
-                    }
-                    consoleBox.innerHTML += "システム構造の最適化とクリーンアップが成功しました。";
+                    btnScan.disabled = true;
                     btnClean.disabled = true;
+                    consoleBox.textContent = "Executing system maintenance...";
 
-                    if (finalReport.garbageItems > 0) {
-                        renderStorage();
+                    try {
+                        const { diagnoseAndCleanFS } = await import("../fs.js");
+                        const finalReport = await diagnoseAndCleanFS(true);
+                        if (!document.body.contains(consoleBox) || currentTabId !== "system") return;
+
+                        const lines = ["<b>[メンテナンス完了]</b>"];
+                        finalReport.logs.forEach(log => {
+                            lines.push(`<span style="color:#fff;">> ${escapeHTML(log)}</span>`);
+                        });
+                        if (finalReport.garbageNames && finalReport.garbageNames.length > 0) {
+                            lines.push(`> <span style="color: #aaa;">[詳細] 削除されたゴミ箱ファイル: ${escapeHTML(finalReport.garbageNames.join(", "))}</span>`);
+                        }
+                        lines.push("システム構造の最適化とクリーンアップが成功しました。");
+                        consoleBox.innerHTML = lines.join("<br>");
+                        consoleBox.scrollTop = consoleBox.scrollHeight;
+
+                        if (finalReport.garbageItems > 0 || (finalReport.orphanFiles || 0) > 0 || finalReport.corruptionDetected) {
+                            renderStorage();
+                        }
+                    } catch (err) {
+                        if (document.body.contains(consoleBox)) {
+                            consoleBox.textContent = `[エラー] メンテナンスに失敗しました: ${err?.message || err}`;
+                        }
+                    } finally {
+                        if (document.body.contains(btnScan)) {
+                            btnScan.disabled = false;
+                        }
                     }
                 });
             };
@@ -1927,15 +2084,22 @@ export default async function SettingsApp(content) {
         async function updateInfo() {
             if (!document.body.contains(info)) return;
 
-            info.innerHTML = `
-                Nexser OS Version: v0.1.0<br>
-                Build Date: 2026-01-21<br>
-                Uptime: ${((Date.now() - (window.bootTime || Date.now())) / 1000).toFixed(1)} s<br>
-                Open Windows: ${document.querySelectorAll(".window").length}<br>
-            `;
+            const rows = [
+                ["OS Version", "Nexser OS v0.1.0"],
+                ["Build Date", "2026-01-21"],
+                ["Uptime", `${((Date.now() - (window.bootTime || Date.now())) / 1000).toFixed(1)} s`],
+                ["Open Windows", `${document.querySelectorAll(".window").length}`]
+            ];
             if (performance.memory) {
-                info.innerHTML += `JS Heap: ${(performance.memory.usedJSHeapSize / 1024 / 1024).toFixed(1)} MB<br>`;
+                rows.push(["JS Heap", `${(performance.memory.usedJSHeapSize / 1024 / 1024).toFixed(1)} MB`]);
             }
+
+            info.innerHTML = rows.map(([k, v]) => `
+                <div class="settings-sysinfo-item">
+                    <span style="color:#444;">${escapeHTML(k)}:</span>
+                    <span style="font-weight:bold; font-family:monospace;">${escapeHTML(v)}</span>
+                </div>
+            `).join("");
         }
 
         let storageUpdateTimer = null;

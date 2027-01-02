@@ -2,6 +2,8 @@
 import { FS, forceSave, markDefaultDeleted, unmarkDefaultDeleted, setBulkUpdating, reorderNodeKeys, isFSReadOnly } from "./fs.js";
 import {
     resolveFS,
+    resolveFSWithPath,
+    findChildKeyCaseInsensitive,
     validateName,
     importFileSmart,
     getUniqueName,
@@ -124,55 +126,70 @@ async function transferItemsToTarget(data, targetPath, targetNode, isCopy) {
     if (!assertWritableFS()) return false;
     if (!data || !targetNode || targetNode.type !== "folder") return false;
 
-    const cleanTargetPath = targetPath.replace(/\\/g, "/").replace(/\/+$/, "");
+    const targetResolved = resolveFSWithPath(targetPath);
+    const cleanTargetPath = (targetResolved ? targetResolved.canonicalPath : targetPath)
+        .replace(/\\/g, "/")
+        .replace(/\/+$/, "") || "C:";
+    const effectiveTargetNode = targetResolved?.node || targetNode;
+    if (!effectiveTargetNode || effectiveTargetNode.type !== "folder") return false;
+
     const isDroppingToTrash = cleanTargetPath.toLowerCase() === "c:/trash";
     const effectiveIsCopy = isDroppingToTrash ? false : isCopy;
 
     let itemEntries = [];
-    let sourcePath = "";
+    let rawSourcePath = "";
 
     if (data.type === "explorer-icons") {
-        sourcePath = (data.sourcePath || "C:/Desktop").replace(/\\/g, "/").replace(/\/+$/, "");
+        rawSourcePath = (data.sourcePath || "C:/Desktop").replace(/\\/g, "/").replace(/\/+$/, "");
         itemEntries = (data.draggedItems || []).map(info => info.name);
     } else if (data.type === "desktop-icons") {
-        sourcePath = "C:/Desktop";
+        rawSourcePath = "C:/Desktop";
         itemEntries = data.names || [];
     } else {
         return false;
     }
 
-    const sourceFolder = resolveFS(sourcePath);
-    if (!sourceFolder) return false;
+    const sourceResolved = resolveFSWithPath(rawSourcePath);
+    const sourceFolder = sourceResolved?.node;
+    if (!sourceFolder || sourceFolder.type !== "folder") return false;
 
+    const sourcePath = sourceResolved.canonicalPath.replace(/\/+$/, "") || "C:";
     const normalizedSourcePath = sourcePath.toLowerCase();
     const isTakingOutFromTrash = (normalizedSourcePath === "c:/trash" || normalizedSourcePath === "trash") && !isDroppingToTrash;
 
     let hasModified = false;
+    const blockedItems = [];
+
     setBulkUpdating(true);
     try {
         for (const itemName of itemEntries) {
-            const rawItem = sourceFolder[itemName];
+            const actualItemName = findChildKeyCaseInsensitive(sourceFolder, itemName, false);
+            if (!actualItemName) continue;
+            const rawItem = sourceFolder[actualItemName];
             if (!rawItem) continue;
 
-            const sourceFullPath = sourcePath ? `${sourcePath}/${itemName}` : itemName;
+            const sourceFullPath = `${sourcePath}/${actualItemName}`;
 
             // 自分自身や子孫フォルダへの移動・コピーを防止
-            if (isDescendantOrSelf(sourceFullPath, targetPath)) continue;
+            if (isDescendantOrSelf(sourceFullPath, cleanTargetPath)) continue;
 
-            // 移動の場合、同じフォルダへのドロップはスキップ
-            if (!effectiveIsCopy && sourcePath === cleanTargetPath) continue;
+            // 移動の場合、同じフォルダへのドロップはスキップ（大小文字無視）
+            if (!effectiveIsCopy && normalizedSourcePath === cleanTargetPath.toLowerCase()) continue;
 
-            // ゴミ箱への移動時はシステム保護アイテムをスキップ
-            if (isDroppingToTrash && rawItem.system === true) continue;
+            // 移動時はシステム保護アイテムを事前にブロック
+            if (!effectiveIsCopy && rawItem.system === true) {
+                blockedItems.push(actualItemName);
+                continue;
+            }
 
-            const cleanBaseName = isTakingOutFromTrash ? itemName.replace(/^\d+_/, "") : itemName;
-            let uniqueTargetName = getUniqueName(targetNode, cleanBaseName);
+            const cleanBaseName = isTakingOutFromTrash ? actualItemName.replace(/^\d+_/, "") : actualItemName;
+            let uniqueTargetName = getUniqueName(effectiveTargetNode, cleanBaseName);
 
-            if (isDroppingToTrash && targetNode[itemName]) {
+            if (isDroppingToTrash && findChildKeyCaseInsensitive(effectiveTargetNode, actualItemName, false)) {
                 let counter = 1;
-                const baseName = `${Date.now()}_${itemName}`;
+                const baseName = `${Date.now()}_${actualItemName}`;
                 uniqueTargetName = baseName;
-                while (targetNode[uniqueTargetName]) {
+                while (findChildKeyCaseInsensitive(effectiveTargetNode, uniqueTargetName, false)) {
                     uniqueTargetName = `${baseName}_${counter++}`;
                 }
             }
@@ -180,15 +197,11 @@ async function transferItemsToTarget(data, targetPath, targetNode, isCopy) {
             const clonedNode = cloneFSNode(rawItem);
             if (isDroppingToTrash) {
                 clonedNode.originalPath = sourcePath;
-                await markDefaultDeleted(sourceFullPath);
             } else if (isTakingOutFromTrash) {
                 delete clonedNode.originalPath;
             }
 
             const newTargetFullPath = `${cleanTargetPath}/${uniqueTargetName}`;
-            if (isTakingOutFromTrash) {
-                await unmarkDefaultDeleted(newTargetFullPath);
-            }
 
             if (effectiveIsCopy) {
                 clearSystemProtection(clonedNode);
@@ -197,7 +210,10 @@ async function transferItemsToTarget(data, targetPath, targetNode, isCopy) {
                 } else if (clonedNode.type === "folder") {
                     await processStorageRecursively(clonedNode, sourceFullPath, newTargetFullPath, true);
                 }
-                targetNode[uniqueTargetName] = clonedNode;
+                effectiveTargetNode[uniqueTargetName] = clonedNode;
+                if (isTakingOutFromTrash) {
+                    await unmarkDefaultDeleted(newTargetFullPath);
+                }
                 hasModified = true;
             } else {
                 if (clonedNode.type === "file" || clonedNode.type === "app") {
@@ -208,27 +224,28 @@ async function transferItemsToTarget(data, targetPath, targetNode, isCopy) {
 
                 let moved = false;
                 try {
-                    moved = delete sourceFolder[itemName];
+                    moved = delete sourceFolder[actualItemName];
                 } catch (_) {
                     moved = false;
                 }
 
                 if (moved) {
-                    targetNode[uniqueTargetName] = clonedNode;
+                    effectiveTargetNode[uniqueTargetName] = clonedNode;
+                    if (isDroppingToTrash) {
+                        await markDefaultDeleted(sourceFullPath);
+                    } else if (isTakingOutFromTrash) {
+                        await unmarkDefaultDeleted(newTargetFullPath);
+                    }
+                    hasModified = true;
                 } else {
+                    // ロック中・保護対象で削除拒否された場合は実データを元のパスへ復元して中断
                     if (clonedNode.type === "file" || clonedNode.type === "app") {
                         await moveFileContent(newTargetFullPath, sourceFullPath).catch(() => deleteFileContentRecursive(newTargetFullPath));
                     } else if (clonedNode.type === "folder") {
                         await processStorageRecursively(clonedNode, newTargetFullPath, sourceFullPath, false).catch(() => deleteFileContentRecursive(newTargetFullPath));
                     }
-
-                    targetNode[uniqueTargetName] = {
-                        type: "link",
-                        target: clonedNode.type === "link" ? clonedNode.target : sourceFullPath,
-                        lastModified: Date.now()
-                    };
+                    blockedItems.push(actualItemName);
                 }
-                hasModified = true;
             }
         }
 
@@ -242,6 +259,12 @@ async function transferItemsToTarget(data, targetPath, targetNode, isCopy) {
     if (hasModified) {
         window.dispatchEvent(new Event("fs-updated"));
         buildDesktop();
+    }
+    if (blockedItems.length > 0) {
+        window.nexser?.windowAPI?.alertWindow(
+            `次の項目は使用中（ロック中）またはシステム保護されているため移動できませんでした:\n${blockedItems.join(", ")}`,
+            { title: "移動できません" }
+        );
     }
     return hasModified;
 }
@@ -294,6 +317,22 @@ export function buildDesktop() {
     const rowHeight = 100;
     const colWidth = 90;
     const maxRows = Math.max(1, Math.floor((availableHeight - 40) / rowHeight));
+
+    if (!window._desktopSelectionState) {
+        window._desktopSelectionState = {
+            isSelecting: false,
+            selectionBox: null,
+            startX: undefined,
+            startY: undefined,
+            wasDragging: false,
+            isRafScheduled: false,
+            rafId: null,
+            latestX: 0,
+            latestY: 0,
+            isCtrlPressed: false
+        };
+    }
+    const selState = window._desktopSelectionState;
 
     function syncIconElement(name, node, iconIndex) {
         let item = existingIconsMap.get(name);
@@ -752,22 +791,6 @@ export function buildDesktop() {
     // --------------------
     // マウスドラッグによる範囲選択処理
     // --------------------
-    if (!window._desktopSelectionState) {
-        window._desktopSelectionState = {
-            isSelecting: false,
-            selectionBox: null,
-            startX: undefined,
-            startY: undefined,
-            wasDragging: false,
-            isRafScheduled: false,
-            rafId: null,
-            latestX: 0,
-            latestY: 0,
-            isCtrlPressed: false
-        };
-    }
-    const selState = window._desktopSelectionState;
-
     if (!window._desktopSelectionGuard) {
         window._desktopSelectionGuard = true;
 
@@ -1310,10 +1333,15 @@ function createNewItem(currentPath, container, itemType = "folder") {
 // --------------------
 async function deleteFSItem(parentPath, itemName, dispatchEvent = true) {
     if (!assertWritableFS()) return false;
-    const parentNode = resolveFS(parentPath);
-    if (!parentNode || !parentNode[itemName]) return false;
+    const parentResolved = resolveFSWithPath(parentPath);
+    const parentNode = parentResolved?.node;
+    if (!parentNode || parentNode.type !== "folder") return false;
 
-    const normalizedParent = parentPath.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+    const actualItemName = findChildKeyCaseInsensitive(parentNode, itemName, false);
+    if (!actualItemName || !parentNode[actualItemName]) return false;
+
+    const cleanParentPath = parentResolved.canonicalPath.replace(/\/+$/, "") || "C:";
+    const normalizedParent = cleanParentPath.toLowerCase();
     const isTrash =
         normalizedParent === "c:/trash" ||
         normalizedParent === "trash" ||
@@ -1323,18 +1351,18 @@ async function deleteFSItem(parentPath, itemName, dispatchEvent = true) {
     // --- ゴミ箱内からの完全消去の場合 ---
     if (isTrash) {
         try {
-            const rawItem = parentNode[itemName];
+            const rawItem = parentNode[actualItemName];
             if (rawItem?.system === true) {
                 throw new Error("Protected system item");
             }
 
-            const cleanName = itemName.replace(/^\d+_/, "");
+            const cleanName = actualItemName.replace(/^\d+_/, "");
             const originalPath = rawItem.originalPath ? `${rawItem.originalPath}/${cleanName}` : cleanName;
 
-            const success = delete parentNode[itemName];
+            const success = delete parentNode[actualItemName];
             if (!success) throw new Error("Blocked by Proxy");
 
-            const trashItemPath = `${parentPath.replace(/\/+$/, "")}/${itemName}`;
+            const trashItemPath = `${cleanParentPath}/${actualItemName}`;
             await deleteFileContentRecursive(trashItemPath);
             await markDefaultDeleted(originalPath);
 
@@ -1344,8 +1372,8 @@ async function deleteFSItem(parentPath, itemName, dispatchEvent = true) {
             }
             return true;
         } catch (e) {
-            console.warn(`[Desktop Guard] 完全削除拒否: ${itemName}`);
-            window.nexser?.windowAPI.alertWindow(`「${itemName}」は保護されているため削除できません`, {
+            console.warn(`[Desktop Guard] 完全削除拒否: ${actualItemName}`);
+            window.nexser?.windowAPI.alertWindow(`「${actualItemName}」は使用中または保護されているため削除できません`, {
                 title: "システム保護",
                 width: 350,
                 height: 160
@@ -1356,7 +1384,7 @@ async function deleteFSItem(parentPath, itemName, dispatchEvent = true) {
 
     // --- 通常フォルダからゴミ箱への移動の場合 ---
     try {
-        const rawItem = parentNode[itemName];
+        const rawItem = parentNode[actualItemName];
         if (!rawItem) return false;
 
         // システム保護アイテムは実データ退避前にブロック
@@ -1364,15 +1392,13 @@ async function deleteFSItem(parentPath, itemName, dispatchEvent = true) {
             throw new Error("Protected system item");
         }
 
-        const cleanParentPath = parentPath.replace(/\/+$/, "");
-        const sourceFullPath = `${cleanParentPath}/${itemName}`;
-
+        const sourceFullPath = `${cleanParentPath}/${actualItemName}`;
         const targetItemData = cloneFSNode(rawItem);
         targetItemData.originalPath = cleanParentPath;
 
         const trashNode = resolveFS("C:/Trash");
         if (!trashNode) {
-            const success = delete parentNode[itemName];
+            const success = delete parentNode[actualItemName];
             if (!success) throw new Error("Blocked by Proxy");
             await markDefaultDeleted(sourceFullPath);
             if (dispatchEvent) {
@@ -1382,12 +1408,12 @@ async function deleteFSItem(parentPath, itemName, dispatchEvent = true) {
             return true;
         }
 
-        let targetName = itemName;
-        if (trashNode[itemName]) {
+        let targetName = actualItemName;
+        if (findChildKeyCaseInsensitive(trashNode, actualItemName, false)) {
             let counter = 1;
-            const baseName = `${Date.now()}_${itemName}`;
+            const baseName = `${Date.now()}_${actualItemName}`;
             targetName = baseName;
-            while (trashNode[targetName]) {
+            while (findChildKeyCaseInsensitive(trashNode, targetName, false)) {
                 targetName = `${baseName}_${counter++}`;
             }
         }
@@ -1401,7 +1427,7 @@ async function deleteFSItem(parentPath, itemName, dispatchEvent = true) {
         }
 
         // 仮想FSツリーから削除（排他ロック等で拒否された場合は実データを元のパスへロールバック）
-        const success = delete parentNode[itemName];
+        const success = delete parentNode[actualItemName];
         if (!success) {
             if (targetItemData.type === "file" || targetItemData.type === "app") {
                 await moveFileContent(trashFullPath, sourceFullPath).catch(() => deleteFileContentRecursive(trashFullPath));
@@ -1420,8 +1446,8 @@ async function deleteFSItem(parentPath, itemName, dispatchEvent = true) {
         }
         return true;
     } catch (e) {
-        console.warn(`[Desktop Guard] 削除拒否: ${itemName}`);
-        window.nexser?.windowAPI.alertWindow(`「${itemName}」は保護されているため削除できません。`, {
+        console.warn(`[Desktop Guard] 削除拒否: ${actualItemName}`);
+        window.nexser?.windowAPI.alertWindow(`「${actualItemName}」は使用中または保護されているため削除できません。`, {
             title: "システム保護",
             width: 350,
             height: 160
@@ -1476,8 +1502,8 @@ function installDesktopWatcher() {
     if (desktopInitialized) return;
     desktopInitialized = true;
     window.addEventListener("fs-updated", async () => {
-        // ログオフ中であれば一切再描画を行わない
-        if (window.nexser?.isLoggingOff) return;
+        // ログオフ・BSOD・CUI待機中は一切再描画を行わない
+        if (isKernelStopped()) return;
 
         // デスクトップのアイコンコンテナが非表示にされている場合は再描画をスキップ
         const iconsContainer = document.getElementById("desktop-icons");
@@ -1486,11 +1512,12 @@ function installDesktopWatcher() {
         // 更新時に拡張子設定も再取得して同期する
         try {
             const savedShowExt = await loadSetting("explorerShowFileExtensions");
+            if (isKernelStopped()) return;
             if (savedShowExt != null) {
                 showFileExtensions = savedShowExt === true || savedShowExt === "true";
             }
         } catch (e) { }
-        buildDesktop();
+        if (!isKernelStopped()) buildDesktop();
     });
 }
 installDesktopWatcher();
@@ -1901,15 +1928,21 @@ async function snapDesktopIconsToGrid(orderedNames = null) {
 window.addEventListener("fs-renamed", async (e) => {
     if (isKernelStopped()) return;
     const { oldPath, oldName, newName } = e.detail || {};
-    if (oldPath === `C:/Desktop/${oldName}` && !autoArrange && iconPositions[oldName]) {
+    if (
+        oldPath &&
+        oldPath.toLowerCase() === `c:/desktop/${String(oldName || "").toLowerCase()}` &&
+        !autoArrange &&
+        iconPositions[oldName]
+    ) {
         iconPositions[newName] = iconPositions[oldName];
         delete iconPositions[oldName];
         await saveSetting("desktop_iconsPositions", iconPositions);
-        buildDesktop();
+        if (!isKernelStopped()) buildDesktop();
     }
 });
 
 window.addEventListener("clipboard-updated", () => {
+    if (isKernelStopped()) return;
     const iconsContainer = document.getElementById("desktop-icons");
     if (!iconsContainer) return;
     iconsContainer.querySelectorAll(".icon").forEach(el => {
